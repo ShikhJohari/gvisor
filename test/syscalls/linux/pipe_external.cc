@@ -413,8 +413,11 @@ TEST_P(HostPipeTest, BlockingReadOpenReturnsWhenWriterComesAndGoes) {
       [&] {
         const FileDescriptor fd =
             ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+        // The writer can still be open when open(2) returns, so wait for
+        // POLLHUP.
         struct pollfd pfd = {.fd = fd.get(), .events = POLLIN};
-        EXPECT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+        EXPECT_THAT(poll(&pfd, 1, absl::ToInt64Milliseconds(kPassingWait)),
+                    SyscallSucceedsWithValue(1));
         EXPECT_EQ(pfd.revents, POLLHUP);
         char c;
         EXPECT_THAT(read(fd.get(), &c, 1), SyscallSucceedsWithValue(0));
@@ -438,9 +441,16 @@ TEST_P(HostPipeTest, BlockingReadOpenIgnoresWriterThatLeftBeforeOpen) {
   // While a reader holds the FIFO open, a writer opens and closes it, without
   // writing. A blocking open for reading that starts after that must wait for
   // a writer, until the signal interrupts it.
-  const FileDescriptor reader =
-      ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY | O_NONBLOCK));
-  ASSERT_NO_ERRNO(Open(path, O_WRONLY | O_NONBLOCK));
+  FileDescriptor reader;
+  ASSERT_TRUE(ReturnsInTime(
+      kPassingWait,
+      [&] {
+        reader = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY | O_NONBLOCK));
+        ASSERT_NO_ERRNO(Open(path, O_WRONLY | O_NONBLOCK));
+      },
+      NoPoke))
+      << "open(O_RDONLY|O_NONBLOCK) blocked without a writer";
+  ASSERT_GE(reader.get(), 0);
   EXPECT_TRUE(ReturnsInTime(
       kSignalWait,
       [&] {
