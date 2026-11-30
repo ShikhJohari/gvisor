@@ -417,34 +417,49 @@ func CreateSocketConnectors(baseDir string) (string, func(), error) {
 
 type pipeCreator func(path string) (cleanup func(), err error)
 
-// idlePipeReleaseDelay is how long createIdlePipe's pipe stays without a peer
-// on the host. It counts from when the pipe is created, before the sandbox
-// starts, so it must be longer than the sandbox start plus the longest wait
-// in a test that passes. A failing test waits at least this long per case.
-const idlePipeReleaseDelay = 8 * time.Second
-
-// createIdlePipe creates a pipe that no test helper opens for
-// idlePipeReleaseDelay. After that, until cleanup, the helper keeps opening
-// the pipe for reading and writing, drains it and writes one byte to it. This
-// ends an open, read or write that blocks on the pipe, so that a failing test
-// ends instead of timing out.
+// createIdlePipe creates a pipe that no test helper opens, and next to it the
+// pipe "<path>-release", which the helper holds open for reading. When a call
+// that blocks on the idle pipe does not return in time, the test writes a
+// byte to the release pipe. From then until cleanup, the helper keeps opening
+// the idle pipe for reading and writing, drains it and writes one byte to it.
+// This ends the blocked open, read or write, so that a failing test ends
+// instead of timing out. A test that passes never sees a peer on the idle
+// pipe, however long it takes to start.
 func createIdlePipe(path string) (func(), error) {
-	if err := unix.Mkfifo(path, 0644); err != nil {
+	releasePath := path + "-release"
+	for _, p := range []string{path, releasePath} {
+		if err := unix.Mkfifo(p, 0644); err != nil {
+			return nil, err
+		}
+	}
+	// With a reader, a test's O_WRONLY|O_NONBLOCK open of the release pipe
+	// succeeds.
+	releaseFD, err := unix.Open(releasePath, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
 		return nil, err
 	}
 	stop := make(chan struct{})
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
-		select {
-		case <-stop:
-			return
-		case <-time.After(idlePipeReleaseDelay):
+		defer unix.Close(releaseFD)
+		// Use unix calls: os.File would wait in the netpoller instead of
+		// returning EAGAIN.
+		var request [1]byte
+		for {
+			// Read returns 0 or fails with EAGAIN until a test writes its
+			// request.
+			if n, _ := unix.Read(releaseFD, request[:]); n > 0 {
+				break
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
 		}
 		buf := make([]byte, 1<<20)
 		for {
-			// Use unix calls: os.File would wait in the netpoller instead of
-			// returning EAGAIN.
 			fd, err := unix.Open(path, unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 			if err != nil {
 				log.Warningf("Failed to open idle pipe %q: %v", path, err)
@@ -479,6 +494,7 @@ func createIdlePipe(path string) (func(), error) {
 //   - /in
 //   - /out
 //   - /idle
+//   - /idle-release
 func CreateFifoTree(baseDir string) (string, func(), error) {
 	dir, err := os.MkdirTemp(baseDir, "pipes")
 	if err != nil {

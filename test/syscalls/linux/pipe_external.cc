@@ -140,18 +140,45 @@ TEST_P(HostPipeTest, WriteLargerThanPipeBuffer) {
 
 // How long a test waits for a call that returns at once on Linux, or once
 // another thread of the test acts. Calls that wait for a signal wait up to
-// kSignalWait. The longest wait in one case (kSignalWait, or kChildBlockDelay
-// plus kPassingWait) plus the sandbox start must stay shorter than the delay
-// after which the host releases calls that block on the "idle" FIFO
-// (idlePipeReleaseDelay in test/uds/uds.go).
+// kSignalWait.
 constexpr absl::Duration kPassingWait = absl::Seconds(3);
 constexpr absl::Duration kSignalWait = absl::Seconds(5);
 
+// FD of the "idle-release" FIFO, or -1. A test writes to it when a call that
+// blocks on the "idle" FIFO did not return in time; the host helper then
+// releases the call (see createIdlePipe in test/uds/uds.go). The FD is opened
+// before the call, so that the request does not walk a path or allocate
+// memory while the call is blocked.
+int release_fd = -1;
+
+// The byte that RequestRelease writes. PrepareRelease stores to it, so that
+// its page is mapped before the call blocks.
+char release_request;
+
+void PrepareRelease() {
+  if (release_fd >= 0) {
+    return;
+  }
+  const char* tree = getenv("TEST_FIFO_TREE");
+  ASSERT_NE(tree, nullptr);
+  release_fd = open(JoinPath(tree, "idle-release").c_str(),
+                    O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+  ASSERT_THAT(release_fd, SyscallSucceeds());
+  release_request = 'r';
+}
+
+void RequestRelease() {
+  EXPECT_THAT(write(release_fd, &release_request, 1),
+              SyscallSucceedsWithValue(1));
+}
+
 // Runs f in a new thread and waits up to timeout for f to return. While it
 // waits, calls poke with the thread's TID every 100 ms. Returns whether f
-// returned in time. If it did not, waits for f to return anyway.
+// returned in time. If it did not, asks the host to release the call, and
+// waits for f to return.
 bool ReturnsInTime(absl::Duration timeout, const std::function<void()>& f,
                    const std::function<void(pid_t)>& poke) {
+  PrepareRelease();
   std::atomic<pid_t> tid{0};
   absl::Notification done;
   ScopedThread thread([&] {
@@ -167,6 +194,9 @@ bool ReturnsInTime(absl::Duration timeout, const std::function<void()>& f,
     }
   }
   const bool returned = done.HasBeenNotified();
+  if (!returned) {
+    RequestRelease();
+  }
   thread.Join();
   return returned;
 }
@@ -199,6 +229,7 @@ constexpr absl::Duration kChildBlockDelay = absl::Seconds(1);
 // Forks a child that runs f, which must block on the FIFO, and sends it
 // SIGKILL. Expects the child to die within kPassingWait, as on Linux.
 void ExpectSigkillEndsChild(const std::function<void()>& f) {
+  PrepareRelease();
   const pid_t child = fork();
   if (child == 0) {
     f();
@@ -221,7 +252,7 @@ void ExpectSigkillEndsChild(const std::function<void()>& f) {
   ASSERT_THAT(ret, SyscallSucceeds());
   EXPECT_EQ(ret, child) << "SIGKILL did not end the child within kPassingWait";
   if (ret == 0) {
-    // The host releases the child's call after a delay.
+    RequestRelease();
     ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
   }
   EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)
@@ -240,6 +271,18 @@ void FillPipe(int fd) {
       },
       NoPoke))
       << "write() on an O_NONBLOCK FD blocked on a full FIFO";
+}
+
+// Opens path for writing once a reader waits in open(2): Linux fails with
+// ENXIO before that, so a poke tries again until it succeeds. Returns the
+// writer, or an invalid FD while the open fails with ENXIO.
+FileDescriptor TryOpenWriter(const std::string& path) {
+  PosixErrorOr<FileDescriptor> w = Open(path, O_WRONLY | O_NONBLOCK);
+  if (!w.ok()) {
+    EXPECT_THAT(w, PosixErrorIs(ENXIO, ::testing::_));
+    return FileDescriptor();
+  }
+  return std::move(w).ValueOrDie();
 }
 
 TEST_P(HostPipeTest, NonblockingReadOpenWithoutWriter) {
@@ -285,19 +328,72 @@ TEST_P(HostPipeTest, BlockingReadOpenReturnsWhenWriterOpens) {
   EXPECT_TRUE(ReturnsInTime(
       kPassingWait, [&] { EXPECT_NO_ERRNO(Open(path, O_RDONLY)); },
       [&](pid_t) {
-        if (writer.get() >= 0) {
-          return;
-        }
-        // Linux fails with ENXIO until the reader is in open(2); try again on
-        // the next poke.
-        PosixErrorOr<FileDescriptor> w = Open(path, O_WRONLY | O_NONBLOCK);
-        if (w.ok()) {
-          writer = std::move(w).ValueOrDie();
-        } else {
-          EXPECT_THAT(w, PosixErrorIs(ENXIO, ::testing::_));
+        if (writer.get() < 0) {
+          writer = TryOpenWriter(path);
         }
       }))
       << "open(O_RDONLY) did not return after a writer opened";
+}
+
+TEST_P(HostPipeTest, BlockingReadOpenReturnsWhenWriterComesAndGoes) {
+  const char* val = getenv(GetParam().c_str());
+  ASSERT_NE(val, nullptr);
+  const std::string path = JoinPath(val, "idle");
+
+  // A writer opens the FIFO and closes it at once, without writing, while the
+  // reader waits in open(2). The open must return, and a read then sees EOF.
+  int pokes = 0;
+  bool opened = false;
+  EXPECT_TRUE(ReturnsInTime(
+      kPassingWait,
+      [&] {
+        const FileDescriptor fd =
+            ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+        char c;
+        EXPECT_THAT(read(fd.get(), &c, 1), SyscallSucceedsWithValue(0));
+      },
+      [&](pid_t) {
+        // Give the reader time to enter open(2): a writer that comes and goes
+        // before then is not seen, on Linux too.
+        if (opened || ++pokes < 3) {
+          return;
+        }
+        opened = TryOpenWriter(path).get() >= 0;
+      }))
+      << "open(O_RDONLY) did not return after a writer opened and closed";
+}
+
+TEST_P(HostPipeTest, BlockingReadOpenRestartsAfterSignalWithSaRestart) {
+  const char* val = getenv(GetParam().c_str());
+  ASSERT_NE(val, nullptr);
+  const std::string path = JoinPath(val, "idle");
+  got_sigusr1 = false;
+  struct sigaction sa = {};
+  sa.sa_handler = +[](int) { got_sigusr1 = true; };
+  sa.sa_flags = SA_RESTART;
+  const auto restore_sigaction =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR1, sa));
+
+  // Signal the reader until the handler runs, then open a writer. With
+  // SA_RESTART, the open must go on after the handler and return the FD.
+  int pokes = 0;
+  FileDescriptor writer;
+  EXPECT_TRUE(ReturnsInTime(
+      kSignalWait, [&] { EXPECT_NO_ERRNO(Open(path, O_RDONLY)); },
+      [&](pid_t tid) {
+        // Give the reader time to enter open(2), so that the signal
+        // interrupts it.
+        if (++pokes < 3) {
+          return;
+        }
+        if (!got_sigusr1) {
+          SignalThread(tid);
+        } else if (writer.get() < 0) {
+          writer = TryOpenWriter(path);
+        }
+      }))
+      << "open(O_RDONLY) did not return after the signal and a writer";
+  EXPECT_TRUE(got_sigusr1);
 }
 
 TEST_P(HostPipeTest, BlockingReadOpenGetsDataOfEarlyWriter) {
