@@ -89,9 +89,10 @@ func nonblockingPipeHasWriter(fd int32) (bool, error) {
 		return false, err
 	}
 	if n == 0 {
-		// The pipe represented by fd is empty and has no writer. If it has
-		// had a writer since fd was opened, which may have opened and closed
-		// between two checks, the host reports POLLHUP on fd.
+		// The pipe represented by fd is empty and has no writer now. The host
+		// reports POLLHUP on fd if a writer had the pipe open after fd was
+		// opened, including one that opened and closed between two checks.
+		// NonBlockingPoll also reports POLLHUP if ppoll fails.
 		return fdnotifier.NonBlockingPoll(fd, waiter.EventHUp)&waiter.EventHUp != 0, nil
 	}
 	// The pipe represented by fd is non-empty, so it either has, or has
