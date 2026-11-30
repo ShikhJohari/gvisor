@@ -250,7 +250,6 @@ bool ReturnsInTime(absl::Duration timeout, const std::function<void()>& f,
 
 void NoPoke(pid_t) {}
 
-std::atomic<bool> got_sigusr1;
 std::atomic<int> sigusr1_count;
 
 // Sends SIGUSR1 to thread tid. A signal that arrives before the thread blocks
@@ -262,15 +261,11 @@ void SignalThread(pid_t tid) {
 }
 
 // Installs a SIGUSR1 handler with flags sa_flags. The handler sets
-// got_sigusr1 and increments sigusr1_count.
+// increments sigusr1_count.
 PosixErrorOr<Cleanup> HandleSIGUSR1(int sa_flags) {
-  got_sigusr1 = false;
   sigusr1_count = 0;
   struct sigaction sa = {};
-  sa.sa_handler = +[](int) {
-    got_sigusr1 = true;
-    sigusr1_count++;
-  };
+  sa.sa_handler = +[](int) { sigusr1_count++; };
   sa.sa_flags = sa_flags;
   return ScopedSigaction(SIGUSR1, sa);
 }
@@ -281,6 +276,28 @@ PosixErrorOr<Cleanup> InterruptOnSIGUSR1() { return HandleSIGUSR1(0); }
 
 // How long ExpectSigkillEndsChild waits for its child to block.
 constexpr absl::Duration kChildBlockDelay = absl::Seconds(1);
+
+// Waits up to kPassingWait for waitpid(child, options) to report the child,
+// and stores its status. If it does not, asks the host to release the
+// child's call, then kills and reaps the child. Returns whether waitpid
+// reported the child in time.
+bool WaitForChild(pid_t child, int options, int* status) {
+  pid_t ret = 0;
+  const absl::Time deadline = absl::Now() + kPassingWait;
+  while ((ret = waitpid(child, status, options | WNOHANG)) == 0 &&
+         absl::Now() < deadline) {
+    absl::SleepFor(absl::Milliseconds(10));
+  }
+  if (ret != 0) {
+    EXPECT_THAT(ret, SyscallSucceedsWithValue(child));
+    return ret == child;
+  }
+  RequestRelease();
+  EXPECT_THAT(kill(child, SIGKILL), SyscallSucceeds());
+  EXPECT_THAT(RetryEINTR(waitpid)(child, status, 0),
+              SyscallSucceedsWithValue(child));
+  return false;
+}
 
 // Forks a child that runs f, which must block on the FIFO, and sends it
 // SIGKILL. Expects the child to die within kPassingWait, as on Linux.
@@ -299,18 +316,8 @@ void ExpectSigkillEndsChild(const std::function<void()>& f) {
   ASSERT_THAT(kill(child, SIGKILL), SyscallSucceeds());
 
   int status = 0;
-  pid_t ret = 0;
-  const absl::Time deadline = absl::Now() + kPassingWait;
-  while ((ret = waitpid(child, &status, WNOHANG)) == 0 &&
-         absl::Now() < deadline) {
-    absl::SleepFor(absl::Milliseconds(10));
-  }
-  ASSERT_THAT(ret, SyscallSucceeds());
-  EXPECT_EQ(ret, child) << "SIGKILL did not end the child within kPassingWait";
-  if (ret == 0) {
-    RequestRelease();
-    ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
-  }
+  EXPECT_TRUE(WaitForChild(child, 0, &status))
+      << "SIGKILL did not end the child within kPassingWait";
   EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)
       << "status " << status;
 }
@@ -506,29 +513,9 @@ TEST_P(HostPipeTest, BlockingReadOpenRestartsAfterStopAndContinue) {
   // As in ExpectSigkillEndsChild, give the child time to block in the call.
   absl::SleepFor(kChildBlockDelay);
 
-  // Waits up to kPassingWait for waitpid(child, options) to report the child.
-  // If it does not, asks the host to release the child's call, and kills the
-  // child.
   int status = 0;
-  const auto wait_child = [&](int options) {
-    pid_t ret = 0;
-    const absl::Time deadline = absl::Now() + kPassingWait;
-    while ((ret = waitpid(child, &status, options | WNOHANG)) == 0 &&
-           absl::Now() < deadline) {
-      absl::SleepFor(absl::Milliseconds(10));
-    }
-    if (ret != 0) {
-      return ret == child;
-    }
-    RequestRelease();
-    EXPECT_THAT(kill(child, SIGKILL), SyscallSucceeds());
-    EXPECT_THAT(RetryEINTR(waitpid)(child, &status, 0),
-                SyscallSucceedsWithValue(child));
-    return false;
-  };
-
   ASSERT_THAT(kill(child, SIGSTOP), SyscallSucceeds());
-  ASSERT_TRUE(wait_child(WUNTRACED))
+  ASSERT_TRUE(WaitForChild(child, WUNTRACED, &status))
       << "SIGSTOP did not stop the child within kPassingWait";
   ASSERT_TRUE(WIFSTOPPED(status)) << "status " << status;
   ASSERT_THAT(kill(child, SIGCONT), SyscallSucceeds());
@@ -542,7 +529,7 @@ TEST_P(HostPipeTest, BlockingReadOpenRestartsAfterStopAndContinue) {
     }
     return w;
   }();
-  ASSERT_TRUE(wait_child(0))
+  ASSERT_TRUE(WaitForChild(child, 0, &status))
       << "open(O_RDONLY) did not return after SIGCONT and a writer";
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
       << "status " << status;
@@ -562,13 +549,11 @@ TEST_P(HostPipeTest, BlockingReadOpenGetsDataOfEarlyWriter) {
     if (wrote) {
       return;
     }
-    PosixErrorOr<FileDescriptor> w = Open(path, O_WRONLY | O_NONBLOCK);
-    if (!w.ok()) {
-      EXPECT_THAT(w, PosixErrorIs(ENXIO, ::testing::_));
+    const FileDescriptor w = TryOpenWriter(path);
+    if (w.get() < 0) {
       return;
     }
-    EXPECT_THAT(write(w.ValueOrDie().get(), "x", 1),
-                SyscallSucceedsWithValue(1));
+    EXPECT_THAT(write(w.get(), "x", 1), SyscallSucceedsWithValue(1));
     wrote = true;
   };
   write_byte();
@@ -765,7 +750,7 @@ TEST_P(HostPipeTest, BlockingWriteLargerThanPipeBufferInterruptedBySignal) {
       kSignalWait,
       [&] {
         const ssize_t n = write(fd.get(), buf.data(), buf.size());
-        EXPECT_TRUE(got_sigusr1) << "write() returned before the signal";
+        EXPECT_GT(sigusr1_count, 0) << "write() returned before the signal";
         EXPECT_THAT(n, SyscallSucceeds());
         EXPECT_LT(n, static_cast<ssize_t>(buf.size()));
       },

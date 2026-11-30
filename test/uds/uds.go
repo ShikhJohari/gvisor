@@ -418,7 +418,7 @@ func CreateSocketConnectors(baseDir string) (string, func(), error) {
 type pipeCreator func(path string) (cleanup func(), err error)
 
 // createIdlePipe creates a pipe that no test helper opens, and next to it the
-// pipe "<path>-release", which the helper holds open for reading. When a call
+// pipe "<path>-release", which the helper holds open. When a call
 // that blocks on the idle pipe does not return in time, the test writes a
 // byte to the release pipe. From then until cleanup, the helper keeps opening
 // the idle pipe for reading and writing, drains it and writes one byte to it.
@@ -432,9 +432,10 @@ func createIdlePipe(path string) (func(), error) {
 			return nil, err
 		}
 	}
-	// With a reader, a test's O_WRONLY|O_NONBLOCK open of the release pipe
-	// succeeds.
-	releaseFD, err := unix.Open(releasePath, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	// Opened for reading and writing, the release pipe always has a reader,
+	// so a test's O_WRONLY|O_NONBLOCK open succeeds, and a writer, so a read
+	// waits for data instead of returning EOF.
+	release, err := os.OpenFile(releasePath, os.O_RDWR, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -442,24 +443,16 @@ func createIdlePipe(path string) (func(), error) {
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
-		defer unix.Close(releaseFD)
-		// Use unix calls: os.File would wait in the netpoller instead of
-		// returning EAGAIN.
+		// Read returns when a test writes its request, or fails when cleanup
+		// closes the release pipe.
 		var request [1]byte
-		for {
-			// Read returns 0 or fails with EAGAIN until a test writes its
-			// request.
-			if n, _ := unix.Read(releaseFD, request[:]); n > 0 {
-				break
-			}
-			select {
-			case <-stop:
-				return
-			case <-time.After(50 * time.Millisecond):
-			}
+		if _, err := release.Read(request[:]); err != nil {
+			return
 		}
 		buf := make([]byte, 1<<20)
 		for {
+			// Use unix calls: os.File would wait in the netpoller instead of
+			// returning EAGAIN.
 			fd, err := unix.Open(path, unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 			if err != nil {
 				log.Warningf("Failed to open idle pipe %q: %v", path, err)
@@ -485,6 +478,7 @@ func createIdlePipe(path string) (func(), error) {
 	}()
 	return func() {
 		close(stop)
+		_ = release.Close()
 		<-stopped
 	}, nil
 }
