@@ -19,6 +19,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -53,6 +54,14 @@
 //
 // A set of ultity sockets will be created externally in $TEST_UDS_TREE and
 // $TEST_UDS_ATTACH_TREE for these tests to interact with.
+
+#ifndef SYS_close_range
+#if defined(__x86_64__) || defined(__aarch64__)
+#define SYS_close_range 436
+#else
+#error "Unknown architecture"
+#endif
+#endif  // SYS_close_range
 
 namespace gvisor {
 namespace testing {
@@ -144,16 +153,10 @@ TEST_P(HostPipeTest, WriteLargerThanPipeBuffer) {
 constexpr absl::Duration kPassingWait = absl::Seconds(3);
 constexpr absl::Duration kSignalWait = absl::Seconds(5);
 
-// FD of the "idle-release" FIFO, or -1. A test writes to it when a call that
-// blocks on the "idle" FIFO did not return in time; the host helper then
-// releases the call (see createIdlePipe in test/uds/uds.go). The FD is opened
-// before the call, so that the request does not walk a path or allocate
-// memory while the call is blocked.
+// FD of the "idle-release" FIFO, or -1. A write to it asks the host helper to
+// release calls that block on the "idle" FIFO (see createIdlePipe in
+// test/uds/uds.go).
 int release_fd = -1;
-
-// The byte that RequestRelease writes. PrepareRelease stores to it, so that
-// its page is mapped before the call blocks.
-char release_request;
 
 void PrepareRelease() {
   if (release_fd >= 0) {
@@ -164,21 +167,45 @@ void PrepareRelease() {
   release_fd = open(JoinPath(tree, "idle-release").c_str(),
                     O_WRONLY | O_NONBLOCK | O_CLOEXEC);
   ASSERT_THAT(release_fd, SyscallSucceeds());
-  release_request = 'r';
 }
 
 void RequestRelease() {
-  EXPECT_THAT(write(release_fd, &release_request, 1),
-              SyscallSucceedsWithValue(1));
+  const char request = 0;
+  EXPECT_THAT(write(release_fd, &request, 1), SyscallSucceedsWithValue(1));
+}
+
+// How much longer than the caller's timeout a releaser waits.
+constexpr absl::Duration kReleaseMargin = absl::Seconds(1);
+
+// Forks a process that asks the host to release a blocked call after timeout
+// plus kReleaseMargin, unless it is killed first. The request comes from
+// another process because, in runsc, every thread of this process can block
+// behind a call that is blocked in the host: such a call can hold this
+// process's address space lock.
+pid_t StartReleaser(absl::Duration timeout) {
+  PrepareRelease();
+  const pid_t pid = fork();
+  if (pid == 0) {
+    // Close the copies of the test's FDs, so that they do not keep a peer of
+    // a FIFO open.
+    TEST_PCHECK(dup2(release_fd, 3) == 3);
+    TEST_PCHECK(syscall(SYS_close_range, 4, ~0U, 0) == 0);
+    absl::SleepFor(timeout + kReleaseMargin);
+    const char request = 0;
+    TEST_PCHECK(write(3, &request, 1) == 1);
+    _exit(0);
+  }
+  return pid;
 }
 
 // Runs f in a new thread and waits up to timeout for f to return. While it
 // waits, calls poke with the thread's TID every 100 ms. Returns whether f
-// returned in time. If it did not, asks the host to release the call, and
-// waits for f to return.
+// returned in time. If it did not, lets the host release the call, and waits
+// for f to return.
 bool ReturnsInTime(absl::Duration timeout, const std::function<void()>& f,
                    const std::function<void(pid_t)>& poke) {
-  PrepareRelease();
+  const pid_t releaser = StartReleaser(timeout);
+  EXPECT_THAT(releaser, SyscallSucceeds());
   std::atomic<pid_t> tid{0};
   absl::Notification done;
   ScopedThread thread([&] {
@@ -194,8 +221,13 @@ bool ReturnsInTime(absl::Duration timeout, const std::function<void()>& f,
     }
   }
   const bool returned = done.HasBeenNotified();
-  if (!returned) {
-    RequestRelease();
+  if (releaser > 0) {
+    if (returned) {
+      EXPECT_THAT(kill(releaser, SIGKILL), SyscallSucceeds());
+    }
+    int status;
+    EXPECT_THAT(RetryEINTR(waitpid)(releaser, &status, 0),
+                SyscallSucceedsWithValue(releaser));
   }
   thread.Join();
   return returned;
