@@ -1028,16 +1028,15 @@ func (fd *controlFDLisa) ConnectWithGroups(sockType uint32, blocking bool, uid l
 	for i, group := range groups {
 		gids[i] = int(group)
 	}
-	connect := func() (int, error) {
-		return fd.ConnectWithCreds(sockType, blocking, uid, gid)
-	}
 	if groupsAlreadySet(gids, impl.config.Groups) {
-		return connect()
+		return fd.ConnectWithCreds(sockType, blocking, uid, gid)
 	}
 	// setgroups(2) needs CAP_SETGID in the effective set, which ConnectWithCreds
 	// clears while the euid is changed. So the supplementary groups are changed
 	// before it.
-	return connectWithGroups(gids, connect)
+	return connectWithGroups(gids, func() (int, error) {
+		return fd.ConnectWithCreds(sockType, blocking, uid, gid)
+	})
 }
 
 // connectWithGroups calls connect on a dedicated OS thread whose supplementary
