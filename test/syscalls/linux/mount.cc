@@ -3084,6 +3084,182 @@ TEST(MountTest, BindRootMountedInOtherBindMountIsMountPoint) {
   EXPECT_THAT(IsUnbindable(b_d), IsPosixErrorOkAndHolds(false));
 }
 
+// A propagation change of a mount in another mount namespace needs
+// CAP_SYS_ADMIN in the user namespace that owns that mount namespace.
+TEST(MountTest, PropagationChangeOfParentNamespaceMountFails) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(dir.path(), O_PATH | O_DIRECTORY));
+  const std::string path = absl::StrCat("/proc/self/fd/", fd.get());
+
+  // Exit statuses of the child when the change succeeds or fails with EINVAL.
+  constexpr int kChanged = 2;
+  constexpr int kInvalid = 3;
+  const std::function<void()> child_fn = [&] {
+    if (mount("", path.c_str(), "", MS_UNBINDABLE, nullptr) == 0) {
+      _exit(kChanged);
+    }
+    if (errno == EINVAL) {
+      _exit(kInvalid);
+    }
+    TEST_CHECK(errno == EPERM);
+  };
+  const int status =
+      ASSERT_NO_ERRNO_AND_VALUE(InForkedUserMountNamespace([] {}, child_fn));
+  // Some Linux versions allow this change, and some fail with EINVAL for every
+  // mount that is not in the caller's mount namespace.
+  SKIP_IF(!IsRunningOnGvisor() && WIFEXITED(status) &&
+          (WEXITSTATUS(status) == kChanged || WEXITSTATUS(status) == kInvalid));
+  EXPECT_EQ(status, 0);
+
+  EXPECT_THAT(IsUnbindable(dir.path()), IsPosixErrorOkAndHolds(false));
+  auto const dst = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const dst_mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount(dir.path(), dst.path(), "", MS_BIND, "", MNT_DETACH));
+}
+
+// A process with CAP_SYS_ADMIN in the user namespace that owns a mount
+// namespace can change the propagation type of a mount in that namespace. If
+// new_userns is true, the mount namespace has its own user namespace, a child
+// of the caller's.
+void TestPropagationChangeOfChildNamespaceMount(bool new_userns) {
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  ASSERT_THAT(mount("", dir.path().c_str(), "", MS_PRIVATE, nullptr),
+              SyscallSucceeds());
+
+  int to_parent[2];
+  int to_child[2];
+  ASSERT_THAT(pipe(to_parent), SyscallSucceeds());
+  FileDescriptor to_parent_rd(to_parent[0]);
+  FileDescriptor to_parent_wr(to_parent[1]);
+  ASSERT_THAT(pipe(to_child), SyscallSucceeds());
+  FileDescriptor to_child_rd(to_child[0]);
+  FileDescriptor to_child_wr(to_child[1]);
+
+  // Exit status of the child when its copy of the mount is not unbindable.
+  constexpr int kNotUnbindable = 2;
+  pid_t child = fork();
+  if (child == 0) {
+    char c = 0;
+    to_parent_rd.reset();
+    to_child_wr.reset();
+    TEST_PCHECK(
+        unshare(new_userns ? CLONE_NEWUSER | CLONE_NEWNS : CLONE_NEWNS) == 0);
+    TEST_PCHECK(write(to_parent_wr.get(), &c, 1) == 1);
+    TEST_PCHECK(read(to_child_rd.get(), &c, 1) == 1);
+    _exit(TEST_CHECK_NO_ERRNO_AND_VALUE(IsUnbindable(dir.path()))
+              ? 0
+              : kNotUnbindable);
+  }
+  ASSERT_THAT(child, SyscallSucceeds());
+  to_parent_wr.reset();
+  to_child_rd.reset();
+  char c = 0;
+  ASSERT_THAT(read(to_parent_rd.get(), &c, 1), SyscallSucceedsWithValue(1));
+
+  const std::string path = absl::StrCat("/proc/", child, "/root", dir.path());
+  const int ret = mount("", path.c_str(), "", MS_UNBINDABLE, nullptr);
+  const int err = errno;
+  ASSERT_THAT(write(to_child_wr.get(), &c, 1), SyscallSucceedsWithValue(1));
+  int status;
+  ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
+  // Some Linux versions fail with EINVAL for every mount that is not in the
+  // caller's mount namespace.
+  SKIP_IF(!IsRunningOnGvisor() && ret == -1 && err == EINVAL);
+  EXPECT_EQ(ret, 0) << "errno = " << err;
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "status = " << status;
+  EXPECT_THAT(IsUnbindable(dir.path()), IsPosixErrorOkAndHolds(false));
+}
+
+TEST(MountTest, PropagationChangeOfChildNamespaceMount) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  TestPropagationChangeOfChildNamespaceMount(/*new_userns=*/false);
+}
+
+TEST(MountTest, PropagationChangeOfChildUserNamespaceMount) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  TestPropagationChangeOfChildNamespaceMount(/*new_userns=*/true);
+}
+
+// An open_tree(2) clone is in an anonymous mount namespace, owned by the user
+// namespace that owns its creator's mount namespace.
+TEST(MountTest, PropagationChangeOfOpenTreeClone) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  const int raw_tree =
+      syscall(SYS_open_tree, AT_FDCWD, dir.path().c_str(), OPEN_TREE_CLONE);
+  ASSERT_THAT(raw_tree, SyscallSucceeds());
+  const FileDescriptor tree(raw_tree);
+  const std::string path = absl::StrCat("/proc/self/fd/", tree.get());
+
+  // Exit statuses of the child when the change succeeds or fails with EINVAL.
+  constexpr int kChanged = 2;
+  constexpr int kInvalid = 3;
+  const std::function<void()> child_fn = [&] {
+    if (mount("", path.c_str(), "", MS_UNBINDABLE, nullptr) == 0) {
+      _exit(kChanged);
+    }
+    if (errno == EINVAL) {
+      _exit(kInvalid);
+    }
+    TEST_CHECK(errno == EPERM);
+  };
+  const int status =
+      ASSERT_NO_ERRNO_AND_VALUE(InForkedUserMountNamespace([] {}, child_fn));
+  const int ret = mount("", path.c_str(), "", MS_UNBINDABLE, nullptr);
+  const int err = errno;
+  // Some Linux versions allow the child's change, and some fail with EINVAL
+  // for every mount that is not in the caller's mount namespace.
+  SKIP_IF(!IsRunningOnGvisor() &&
+          ((WIFEXITED(status) && (WEXITSTATUS(status) == kChanged ||
+                                  WEXITSTATUS(status) == kInvalid)) ||
+           (ret == -1 && err == EINVAL)));
+  EXPECT_EQ(status, 0);
+  EXPECT_EQ(ret, 0) << "errno = " << err;
+  EXPECT_THAT(IsUnbindable(dir.path()), IsPosixErrorOkAndHolds(false));
+}
+
+// A propagation change of a mount that is not in a mount namespace fails with
+// EINVAL, also for a caller without CAP_SYS_ADMIN in the owner of the mount's
+// former namespace.
+TEST(MountTest, PropagationChangeOfDetachedMountFails) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(dir.path(), O_PATH | O_DIRECTORY));
+  mnt.Release()();
+  const std::string path = absl::StrCat("/proc/self/fd/", fd.get());
+
+  // Some Linux versions allow this change.
+  SKIP_IF(!IsRunningOnGvisor() &&
+          mount("", path.c_str(), "", MS_PRIVATE, nullptr) == 0);
+  for (const uint64_t type : {MS_SHARED, MS_PRIVATE, MS_SLAVE, MS_UNBINDABLE}) {
+    EXPECT_THAT(mount("", path.c_str(), "", type, nullptr),
+                SyscallFailsWithErrno(EINVAL))
+        << "type = " << type;
+  }
+
+  const std::function<void()> child_fn = [&] {
+    TEST_CHECK_ERRNO(mount("", path.c_str(), "", MS_UNBINDABLE, nullptr),
+                     EINVAL);
+  };
+  EXPECT_THAT(InForkedUserMountNamespace([] {}, child_fn),
+              IsPosixErrorOkAndHolds(0));
+}
+
 // A copy of a mount namespace in a new user namespace keeps an unbindable root
 // and unbindable submounts.
 TEST(MountTest, UserNamespaceCopyKeepsUnbindableRoot) {
