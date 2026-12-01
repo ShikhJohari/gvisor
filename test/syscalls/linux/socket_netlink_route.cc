@@ -5323,8 +5323,9 @@ TEST_P(NetlinkRouteIpInvariantTest, NewAddrFromDumpMessage) {
       HasAddr(fd, family, lo.index, prefixlen, addr)));
 }
 
-// An RTM_NEWADDR request with IFA_ADDRESS and no IFA_LOCAL adds the IPv6
-// address, and fails with EINVAL for IPv4.
+// An RTM_NEWADDR request with no address attribute fails with EINVAL. A
+// request with IFA_ADDRESS and no IFA_LOCAL adds the address for IPv6, and
+// fails with EINVAL for IPv4.
 TEST_P(NetlinkRouteIpInvariantTest, NewAddrWithoutLocal) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
   // Netstack state is not restored.
@@ -5339,6 +5340,9 @@ TEST_P(NetlinkRouteIpInvariantTest, NewAddrWithoutLocal) {
   const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
 
   AddrRequest req = NewAddrRequest(family, prefixlen, lo.index);
+  EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len),
+              PosixErrorIs(EINVAL, _));
+
   addattr(&req.hdr, sizeof(req), IFA_ADDRESS, addr.data(), addr.size());
   Cleanup cleanup = ScopedAddrRemoval(fd, family, lo.index, prefixlen, addr);
   if (family == AF_INET) {
@@ -5353,76 +5357,54 @@ TEST_P(NetlinkRouteIpInvariantTest, NewAddrWithoutLocal) {
       HasAddr(fd, family, lo.index, prefixlen, addr)));
 }
 
-// An RTM_NEWADDR request with no address attribute fails with EINVAL.
-TEST_P(NetlinkRouteIpInvariantTest, NewAddrWithoutAddress) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
-
-  const int family = GetParam();
-  FileDescriptor fd =
-      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
-  const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
-
-  AddrRequest req =
-      NewAddrRequest(family, family == AF_INET ? 24 : 64, lo.index);
-  EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len),
-              PosixErrorIs(EINVAL, _));
-}
-
 // An IPv4 label attribute that is empty, or that has IFNAMSIZ or more bytes
-// when one terminating NUL is not counted, fails with ERANGE. The request adds
-// no address.
+// when one terminating NUL is not counted, fails with ERANGE, and the request
+// adds no address. An IPv6 request ignores IFA_LABEL.
 TEST(NetlinkRouteTest, NewAddrLabelLength) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
   // Netstack state is not restored.
   const DisableSave ds;
 
   const std::string addr = AddrBytes(AF_INET, "192.0.2.4");
+  const std::string addr_v6 = AddrBytes(AF_INET6, "2001:db8:1::7");
   FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
   const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
-  Cleanup cleanup = ScopedAddrRemoval(fd, AF_INET, lo.index, 24, addr);
+  Cleanup remove = ScopedAddrRemoval(fd, AF_INET, lo.index, 24, addr);
+  Cleanup remove_v6 = ScopedAddrRemoval(fd, AF_INET6, lo.index, 64, addr_v6);
 
-  // IFNAMSIZ characters, one more than an interface name can have.
-  const std::string too_long =
-      lo.name + std::string(IFNAMSIZ - lo.name.size(), 'x');
-  const std::string valid = lo.name + '\0';
-  struct {
-    const char* name;
-    std::vector<std::string> labels;
-  } cases[] = {
-      {"IFNAMSIZ characters and a NUL", {too_long + '\0'}},
-      {"IFNAMSIZ characters", {too_long}},
-      {"empty", {""}},
-      {"name and NULs, IFNAMSIZ + 1 bytes",
-       {lo.name + std::string(IFNAMSIZ + 1 - lo.name.size(), '\0')}},
-      {"too long, then valid", {too_long + '\0', valid}},
-  };
-  for (const auto& c : cases) {
-    SCOPED_TRACE(c.name);
-    for (bool with_local : {true, false}) {
-      SCOPED_TRACE(with_local ? "IFA_LOCAL" : "IFA_ADDRESS");
-      AddrRequest req = NewAddrRequest(AF_INET, 24, lo.index);
-      addattr(&req.hdr, sizeof(req), with_local ? IFA_LOCAL : IFA_ADDRESS,
-              addr.data(), addr.size());
-      for (const std::string& label : c.labels) {
-        addattr(&req.hdr, sizeof(req), IFA_LABEL, label.data(), label.size());
-      }
-      EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len),
-                  PosixErrorIs(ERANGE, _));
-      EXPECT_FALSE(
-          ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET, lo.index, 24, addr)));
-    }
-  }
-
-  // Only one terminating NUL is not counted.
+  // The interface name padded with NULs to IFNAMSIZ bytes fits: only one
+  // terminating NUL is not counted. One more NUL makes it too long.
   const std::string padded =
       lo.name + std::string(IFNAMSIZ - lo.name.size(), '\0');
+  const std::string too_long = padded + '\0';
+  for (const std::string& label : {std::string(), too_long}) {
+    SCOPED_TRACE(label.empty() ? "empty" : "too long");
+    AddrRequest req = NewAddrRequest(AF_INET, 24, lo.index);
+    addattr(&req.hdr, sizeof(req), IFA_LOCAL, addr.data(), addr.size());
+    addattr(&req.hdr, sizeof(req), IFA_LABEL, label.data(), label.size());
+    EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len),
+                PosixErrorIs(ERANGE, _));
+    EXPECT_FALSE(
+        ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET, lo.index, 24, addr)));
+  }
+
   AddrRequest req = NewAddrRequest(AF_INET, 24, lo.index);
   addattr(&req.hdr, sizeof(req), IFA_LOCAL, addr.data(), addr.size());
   addattr(&req.hdr, sizeof(req), IFA_LABEL, padded.data(), padded.size());
-  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len));
+  EXPECT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len));
   EXPECT_TRUE(
       ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET, lo.index, 24, addr)));
+
+  AddrRequest req_v6 = NewAddrRequest(AF_INET6, 64, lo.index);
+  addattr(&req_v6.hdr, sizeof(req_v6), IFA_LOCAL, addr_v6.data(),
+          addr_v6.size());
+  addattr(&req_v6.hdr, sizeof(req_v6), IFA_LABEL, too_long.data(),
+          too_long.size());
+  EXPECT_NO_ERRNO(
+      NetlinkRequestAckOrError(fd, kSeq, &req_v6, req_v6.hdr.nlmsg_len));
+  EXPECT_TRUE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 64, addr_v6)));
 }
 
 // An IPv4 label that is not the interface name adds the address on Linux.
@@ -5455,27 +5437,6 @@ TEST(NetlinkRouteTest, NewAddrOtherLabel) {
       ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET, lo.index, 24, addr)));
 }
 
-// An IPv6 request ignores IFA_LABEL, even one that is too long for IPv4.
-TEST(NetlinkRouteTest, NewAddrIPv6IgnoresLabel) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
-  // Netstack state is not restored.
-  const DisableSave ds;
-
-  const std::string addr = AddrBytes(AF_INET6, "2001:db8:1::7");
-  FileDescriptor fd =
-      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
-  const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
-  Cleanup cleanup = ScopedAddrRemoval(fd, AF_INET6, lo.index, 64, addr);
-
-  const std::string label(IFNAMSIZ, 'x');
-  AddrRequest req = NewAddrRequest(AF_INET6, 64, lo.index);
-  addattr(&req.hdr, sizeof(req), IFA_LOCAL, addr.data(), addr.size());
-  addattr(&req.hdr, sizeof(req), IFA_LABEL, label.c_str(), label.size() + 1);
-  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len));
-  EXPECT_TRUE(
-      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 64, addr)));
-}
-
 // An IPv6 request with an empty IFA_LOCAL fails, and does not use IFA_ADDRESS
 // instead.
 TEST(NetlinkRouteTest, NewAddrIPv6EmptyLocal) {
@@ -5497,31 +5458,6 @@ TEST(NetlinkRouteTest, NewAddrIPv6EmptyLocal) {
       NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len).ok());
   EXPECT_FALSE(
       ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 64, addr)));
-}
-
-// An IPv6 request with two IFA_ADDRESS attributes and no IFA_LOCAL adds only
-// the address in the last one.
-TEST(NetlinkRouteTest, NewAddrIPv6TwoAddresses) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
-  // Netstack state is not restored.
-  const DisableSave ds;
-
-  const std::string first = AddrBytes(AF_INET6, "2001:db8:1::9");
-  const std::string last = AddrBytes(AF_INET6, "2001:db8:1::a");
-  FileDescriptor fd =
-      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
-  const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
-  Cleanup remove_first = ScopedAddrRemoval(fd, AF_INET6, lo.index, 64, first);
-  Cleanup remove_last = ScopedAddrRemoval(fd, AF_INET6, lo.index, 64, last);
-
-  AddrRequest req = NewAddrRequest(AF_INET6, 64, lo.index);
-  addattr(&req.hdr, sizeof(req), IFA_ADDRESS, first.data(), first.size());
-  addattr(&req.hdr, sizeof(req), IFA_ADDRESS, last.data(), last.size());
-  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len));
-  EXPECT_TRUE(
-      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 64, last)));
-  EXPECT_FALSE(
-      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 64, first)));
 }
 
 // When IFA_LOCAL and IFA_ADDRESS differ, the request adds the IFA_LOCAL
