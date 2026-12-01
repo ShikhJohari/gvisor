@@ -2694,9 +2694,10 @@ TEST(MountTest, MakeUnbindableRecursive) {
   auto const child_mnt = ASSERT_NO_ERRNO_AND_VALUE(
       Mount("", child.path(), kTmpfs, 0, "", MNT_DETACH));
 
-  ASSERT_THAT(
-      mount("", dir.path().c_str(), "", MS_UNBINDABLE | MS_REC, nullptr),
-      SyscallSucceeds());
+  // A propagation change accepts MS_SILENT.
+  ASSERT_THAT(mount("", dir.path().c_str(), "",
+                    MS_UNBINDABLE | MS_REC | MS_SILENT, nullptr),
+              SyscallSucceeds());
 
   EXPECT_THAT(IsUnbindable(dir.path()), IsPosixErrorOkAndHolds(true));
   EXPECT_THAT(IsUnbindable(child.path()), IsPosixErrorOkAndHolds(true));
@@ -2931,32 +2932,112 @@ TEST(MountTest, BindWithUnbindableFlag) {
 }
 
 // mount(2) changes the propagation type unless MS_REMOUNT or MS_BIND is set.
-// The change accepts MS_REC and MS_SILENT, and fails with EINVAL with any
-// other flag.
+// The change fails with EINVAL with any flag other than MS_REC and MS_SILENT.
 TEST(MountTest, PropagationChangeWithOtherFlagsFails) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
 
   for (const uint64_t type : {MS_SHARED, MS_PRIVATE, MS_SLAVE, MS_UNBINDABLE}) {
     for (const uint64_t extra :
          {MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_SYNCHRONOUS,
           MS_MANDLOCK, MS_DIRSYNC, MS_NOATIME, MS_MOVE, MS_POSIXACL,
           MS_RELATIME, MS_STRICTATIME, MS_LAZYTIME}) {
-      SCOPED_TRACE(absl::StrCat("type = ", type, ", extra = ", extra));
-      auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-      auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
-          Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
-
       EXPECT_THAT(mount("", dir.path().c_str(), "", type | extra, nullptr),
-                  SyscallFailsWithErrno(EINVAL));
-      EXPECT_THAT(IsUnbindable(dir.path()), IsPosixErrorOkAndHolds(false));
-      EXPECT_NO_ERRNO(
-          CreateWithContents(JoinPath(dir.path(), "file"), "", 0666));
-
-      EXPECT_THAT(
-          mount("", dir.path().c_str(), "", type | MS_REC | MS_SILENT, nullptr),
-          SyscallSucceeds());
+                  SyscallFailsWithErrno(EINVAL))
+          << "type = " << type << ", extra = " << extra;
     }
   }
+
+  // The failed changes, MS_UNBINDABLE | MS_RDONLY among them, leave the mount
+  // writable and bindable.
+  EXPECT_NO_ERRNO(CreateWithContents(JoinPath(dir.path(), "file"), "", 0666));
+  auto const dst = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const dst_mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount(dir.path(), dst.path(), "", MS_BIND, "", MNT_DETACH));
+}
+
+// A propagation change applies to the mount that holds the final dentry. "."
+// and a magic link that name the root of a mount do not cross a mount stacked
+// on it.
+TEST(MountTest, PropagationChangeOfCoveredMountRoot) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  for (const bool use_cwd : {false, true}) {
+    SCOPED_TRACE(use_cwd ? "cwd" : "magic link");
+    auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    auto const lower_mnt = ASSERT_NO_ERRNO_AND_VALUE(
+        Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+    const FileDescriptor lower =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(dir.path(), O_PATH | O_DIRECTORY));
+    const FileDescriptor cwd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(".", O_PATH | O_DIRECTORY));
+    if (use_cwd) {
+      ASSERT_THAT(fchdir(lower.get()), SyscallSucceeds());
+    }
+    const Cleanup restore_cwd(
+        [&] { EXPECT_THAT(fchdir(cwd.get()), SyscallSucceeds()); });
+    auto const upper_mnt = ASSERT_NO_ERRNO_AND_VALUE(
+        Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+    const std::string lower_path =
+        use_cwd ? "." : absl::StrCat("/proc/self/fd/", lower.get());
+
+    ASSERT_THAT(mount("", lower_path.c_str(), "", MS_UNBINDABLE, nullptr),
+                SyscallSucceeds());
+
+    auto const dst = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    EXPECT_THAT(
+        mount(lower_path.c_str(), dst.path().c_str(), "", MS_BIND, nullptr),
+        SyscallFailsWithErrno(EINVAL));
+    EXPECT_NO_ERRNO(Mount(dir.path(), dst.path(), "", MS_BIND, "", MNT_DETACH));
+  }
+}
+
+// "/" names the root of the process's root mount, even if a mount is stacked on
+// it.
+TEST(MountTest, PropagationChangeOfCoveredProcessRoot) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_CHROOT)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::function<void()> child_fn = [&] {
+    // The mounts below go away with the child's mount namespace.
+    TEST_CHECK_SUCCESS(unshare(CLONE_NEWNS));
+    TEST_CHECK_SUCCESS(mount("", "/", "", MS_PRIVATE | MS_REC, nullptr));
+    TEST_CHECK_SUCCESS(mount("", dir.path().c_str(), kTmpfs, 0, nullptr));
+    TEST_CHECK_SUCCESS(mkdir(JoinPath(dir.path(), "dst").c_str(), 0700));
+    TEST_CHECK_SUCCESS(chroot(dir.path().c_str()));
+    TEST_CHECK_SUCCESS(chdir("/"));
+    TEST_CHECK_SUCCESS(mount("", "/", kTmpfs, 0, nullptr));
+
+    TEST_CHECK_SUCCESS(mount("", "/", "", MS_UNBINDABLE, nullptr));
+    TEST_CHECK_ERRNO(mount("/", "/dst", "", MS_BIND, nullptr), EINVAL);
+  };
+  EXPECT_THAT(InForkedProcess(child_fn), IsPosixErrorOkAndHolds(0));
+}
+
+// "." names a directory that is not the root of its mount, even if a mount is
+// stacked on it.
+TEST(MountTest, PropagationChangeOfCoveredDirFails) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  auto const sub = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(dir.path()));
+  const FileDescriptor cwd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(".", O_PATH | O_DIRECTORY));
+  ASSERT_THAT(chdir(sub.path().c_str()), SyscallSucceeds());
+  const Cleanup restore_cwd(
+      [&] { EXPECT_THAT(fchdir(cwd.get()), SyscallSucceeds()); });
+  auto const sub_mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", sub.path(), kTmpfs, 0, "", MNT_DETACH));
+
+  EXPECT_THAT(mount("", ".", "", MS_UNBINDABLE, nullptr),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(IsUnbindable(sub.path()), IsPosixErrorOkAndHolds(false));
 }
 
 // mount(2) looks up the path before it checks the propagation flags.
