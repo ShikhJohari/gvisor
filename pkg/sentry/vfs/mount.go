@@ -1532,8 +1532,12 @@ func (vfs *VirtualFilesystem) getMountpoint(ctx context.Context, creds *auth.Cre
 		if mnt := vfs.getMountAt(ctx, vd.mount, vd.dentry); mnt != nil {
 			vd.mount.DecRef(ctx)
 			vd.mount = mnt
+			return vd, nil
 		}
-	} else if vd.dentry != vd.mount.root {
+	}
+	// A dentry that is a mount point only in another mount of the same
+	// filesystem is not a mount point in vd.mount.
+	if vd.dentry != vd.mount.root {
 		vd.DecRef(ctx)
 		return VirtualDentry{}, linuxerr.EINVAL
 	}

@@ -110,25 +110,29 @@ func (vfs *VirtualFilesystem) abortUncommitedMount(ctx context.Context, mnt *Mou
 // SetMountPropagationAt changes the propagation type of the mount pointed to by
 // pop.
 func (vfs *VirtualFilesystem) SetMountPropagationAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, propFlag uint32) error {
-	recursive := propFlag&linux.MS_REC != 0
-	propFlag &= propagationFlags
-	// Check if flags is a power of 2. If not then more than one flag is set.
-	if !bits.IsPowerOfTwo(propFlag) {
-		return linuxerr.EINVAL
-	}
 	vd, err := vfs.getMountpoint(ctx, creds, pop)
 	if err != nil {
 		return err
 	}
 	defer vd.DecRef(ctx)
-	vfs.SetMountPropagation(vd.mount, propFlag, recursive)
-	return nil
+	recursive := propFlag&linux.MS_REC != 0
+	propFlag &^= linux.MS_REC | linux.MS_SILENT
+	// Exactly one propagation type, and no other flag, must be set.
+	if propFlag&^propagationFlags != 0 || !bits.IsPowerOfTwo(propFlag) {
+		return linuxerr.EINVAL
+	}
+	return vfs.SetMountPropagation(vd.mount, propFlag, recursive)
 }
 
 // SetMountPropagation changes the propagation type of the mount.
 func (vfs *VirtualFilesystem) SetMountPropagation(mnt *Mount, propFlag uint32, recursive bool) error {
 	vfs.lockMounts()
 	defer vfs.unlockMounts(context.Background())
+	return vfs.setMountPropagationLocked(mnt, propFlag, recursive)
+}
+
+// +checklocks:vfs.mountMu
+func (vfs *VirtualFilesystem) setMountPropagationLocked(mnt *Mount, propFlag uint32, recursive bool) error {
 	if propFlag == linux.MS_SHARED {
 		if err := vfs.allocMountGroupIDs(mnt, recursive); err != nil {
 			return err
