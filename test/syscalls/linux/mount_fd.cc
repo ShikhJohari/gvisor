@@ -974,11 +974,10 @@ TEST(OpenTreeTest, OpenTreeCloneRecursiveLockedUnbindableFails) {
   ASSERT_THAT(mkdir(sub_path.c_str(), 0755), SyscallSucceeds());
   auto const sub_mnt =
       ASSERT_NO_ERRNO_AND_VALUE(Mount("", sub_path, kTmpfs, 0, "", MNT_DETACH));
-  ASSERT_THAT(mount("", sub_path.c_str(), "", MS_UNBINDABLE, nullptr),
-              SyscallSucceeds());
 
   const std::function<void()> child_fn = [&] {
     // The copy of sub in this mount namespace is locked.
+    TEST_CHECK_SUCCESS(mount("", sub_path.c_str(), "", MS_UNBINDABLE, nullptr));
     TEST_CHECK_ERRNO(
         open_tree(AT_FDCWD, dir.path().c_str(), OPEN_TREE_CLONE | AT_RECURSIVE),
         EPERM);
