@@ -110,11 +110,18 @@ func (vfs *VirtualFilesystem) abortUncommitedMount(ctx context.Context, mnt *Mou
 // SetMountPropagationAt changes the propagation type of the mount pointed to by
 // pop.
 func (vfs *VirtualFilesystem) SetMountPropagationAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, propFlag uint32) error {
-	vd, err := vfs.getMountpoint(ctx, creds, pop)
+	vd, err := vfs.GetDentryAt(ctx, creds, pop, &GetDentryOptions{})
 	if err != nil {
 		return err
 	}
 	defer vd.DecRef(ctx)
+	// Use the dentry that path resolution returns, as Linux's do_mount()
+	// does. Only umount(2) crosses a mount stacked on the final dentry. A
+	// path such as "/", "." or a magic link can end on the root of a covered
+	// mount. Like Linux's path_mounted(), require the root of the mount.
+	if vd.dentry != vd.mount.root {
+		return linuxerr.EINVAL
+	}
 	recursive := propFlag&linux.MS_REC != 0
 	propFlag &^= linux.MS_REC | linux.MS_SILENT
 	// Exactly one propagation type, and no other flag, must be set.
