@@ -37,6 +37,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/str_cat.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -48,6 +49,7 @@
 #include "test/util/signal_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
+#include "test/util/timer_util.h"
 
 // This file contains tests specific to connecting to host UDS managed outside
 // the sandbox / test.
@@ -176,15 +178,16 @@ void RequestRelease() {
   EXPECT_THAT(write(release_fd, &request, 1), SyscallSucceedsWithValue(1));
 }
 
-// How much longer than the caller's deadline a releaser waits.
+// How long after a call's timeout the releaser asks the host to release the
+// call.
 constexpr absl::Duration kReleaseMargin = absl::Seconds(1);
 
-// Forks a process that asks the host to release a blocked call at deadline
-// plus kReleaseMargin, unless it is killed first. Returns its PID, or -1. The
-// request comes from another process because, in runsc, a call that is
-// blocked in the host can hold this process's address space lock, and another
-// thread of this process that needs the lock then waits too.
-pid_t StartReleaser(absl::Time deadline) {
+// Forks a process that asks the host to release a blocked call after delay,
+// unless it is killed first. Returns its PID, or -1. The request comes from
+// another process because, in runsc, a call that is blocked in the host can
+// hold this process's address space lock, and another thread of this process
+// that needs the lock then waits too.
+pid_t StartReleaser(absl::Duration delay) {
   PrepareRelease();
   if (release_fd < 0) {
     return -1;
@@ -200,7 +203,7 @@ pid_t StartReleaser(absl::Time deadline) {
         close(fd);
       }
     }
-    absl::SleepFor(deadline + kReleaseMargin - absl::Now());
+    absl::SleepFor(delay);
     const char request = 0;
     TEST_PCHECK(write(3, &request, 1) == 1);
     _exit(0);
@@ -213,42 +216,66 @@ pid_t StartReleaser(absl::Time deadline) {
 // waits, calls poke with the thread's TID every 100 ms. Returns whether f
 // returned in time. If it did not, lets the host release the call, and waits
 // for f to return.
+//
+// When f returns, the thread that runs f kills the releaser and then reads
+// the clock. The caller's thread cannot tell whether f was in time. It can
+// wait behind f (see StartReleaser), or be late for another reason. Then it
+// sees f return only after the host released the call. The releaser sends its
+// request kReleaseMargin after the timeout. So when the clock shows less than
+// the timeout, the releaser was killed before it sent its request, and the
+// call was not released. The clock is monotonic, so a step of the wall clock
+// does not change the result.
 bool ReturnsInTime(absl::Duration timeout, const std::function<void()>& f,
                    const std::function<void(pid_t)>& poke) {
-  const absl::Time deadline = absl::Now() + timeout;
-  const pid_t releaser = StartReleaser(deadline);
+  MonotonicTimer timer;
+  timer.Start();
+  const pid_t releaser = StartReleaser(timeout + kReleaseMargin);
   if (releaser < 0) {
     // Without a releaser, a call that blocks would hang the test.
     ADD_FAILURE() << "cannot start the releaser";
     return false;
   }
   std::atomic<pid_t> tid{0};
+  bool in_time = false;
   absl::Notification done;
   ScopedThread thread([&] {
     tid = gettid();
     f();
+    EXPECT_THAT(kill(releaser, SIGKILL), SyscallSucceeds());
+    in_time = timer.Duration() < timeout;
     done.Notify();
   });
   while (!done.WaitForNotificationWithTimeout(absl::Milliseconds(100)) &&
-         absl::Now() < deadline) {
+         timer.Duration() < timeout) {
     if (pid_t t = tid.load(); t != 0) {
       poke(t);
     }
   }
-  const bool returned = done.HasBeenNotified();
-  if (returned) {
-    EXPECT_THAT(kill(releaser, SIGKILL), SyscallSucceeds());
-  }
-  int status = 0;
-  EXPECT_THAT(RetryEINTR(waitpid)(releaser, &status, 0),
-              SyscallSucceedsWithValue(releaser));
+  // Join the thread before reaping the releaser, so that the thread cannot
+  // send its signal to a PID that is free again. If f still blocks, Join
+  // waits until the host releases the call at the releaser's request.
   thread.Join();
-  // If the releaser sent its request, f returned only because of it, even
-  // when this thread saw it return: this thread can also wait behind f.
-  return returned && !WIFEXITED(status);
+  EXPECT_THAT(RetryEINTR(waitpid)(releaser, nullptr, 0),
+              SyscallSucceedsWithValue(releaser));
+  return in_time;
 }
 
 void NoPoke(pid_t) {}
+
+// Returns whether thread tid of this process is in an interruptible sleep:
+// state "S" in /proc/self/task/[tid]/stat.
+bool InInterruptibleSleep(pid_t tid) {
+  const PosixErrorOr<std::string> contents =
+      GetContents(absl::StrCat("/proc/self/task/", tid, "/stat"));
+  if (!contents.ok()) {
+    return false;
+  }
+  // The format is "pid (comm) state ...", and comm can contain ')'.
+  const std::string& stat = contents.ValueOrDie();
+  const size_t paren = stat.rfind(')');
+  return paren != std::string::npos && paren + 2 < stat.size() &&
+         stat[paren + 2] == 'S';
+}
 
 std::atomic<int> sigusr1_count;
 
@@ -398,13 +425,6 @@ TEST_P(HostPipeTest, BlockingReadOpenReturnsWhenWriterOpens) {
       << "open(O_RDONLY) did not return after a writer opened";
 }
 
-// How many pokes a test waits before a writer opens the FIFO, while a reader
-// blocks in open(2). Linux fails the writer's open with ENXIO until the reader
-// waits. In runsc, the writer's open can succeed earlier, because the walk
-// holds the FIFO open for reading on the host, and the reader does not see a
-// writer that closed before the reader opened its host FD.
-constexpr int kPokesBeforeWriterOpens = 3;
-
 TEST_P(HostPipeTest, BlockingReadOpenReturnsWhenWriterComesAndGoes) {
   const char* val = getenv(GetParam().c_str());
   ASSERT_NE(val, nullptr);
@@ -413,13 +433,22 @@ TEST_P(HostPipeTest, BlockingReadOpenReturnsWhenWriterComesAndGoes) {
   // A writer opens the FIFO and closes it at once, without writing, while the
   // reader waits in open(2). The open must return. Then poll sees POLLHUP and
   // a read sees EOF.
-  int pokes = 0;
+  //
+  // The writer opens only while the reader is in an interruptible sleep in
+  // open(2), which is how a thread waits there for a peer. Linux fails the
+  // writer's open with ENXIO before that. In runsc it can succeed earlier,
+  // because the walk holds the FIFO open for reading on the host. The reader
+  // does not see a writer that opened and closed before the reader's open(2)
+  // opened its own host FD. The reader sleeps only after that.
+  std::atomic<bool> in_open{false};
   bool opened = false;
   EXPECT_TRUE(ReturnsInTime(
       kPassingWait,
       [&] {
-        const FileDescriptor fd =
-            ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+        in_open = true;
+        PosixErrorOr<FileDescriptor> reader = Open(path, O_RDONLY);
+        in_open = false;
+        const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(std::move(reader));
         // The writer can still be open when open(2) returns, so wait for
         // POLLHUP.
         struct pollfd pfd = {.fd = fd.get(), .events = POLLIN};
@@ -429,13 +458,14 @@ TEST_P(HostPipeTest, BlockingReadOpenReturnsWhenWriterComesAndGoes) {
         char c;
         EXPECT_THAT(read(fd.get(), &c, 1), SyscallSucceedsWithValue(0));
       },
-      [&](pid_t) {
-        if (opened || ++pokes < kPokesBeforeWriterOpens) {
+      [&](pid_t tid) {
+        if (opened || !in_open || !InInterruptibleSleep(tid)) {
           return;
         }
         opened = TryOpenWriter(path).get() >= 0;
       }))
       << "open(O_RDONLY) did not return after a writer opened and closed";
+  EXPECT_TRUE(opened) << "no writer opened while the reader slept in open(2)";
 }
 
 TEST_P(HostPipeTest, BlockingReadOpenIgnoresWriterThatLeftBeforeOpen) {
@@ -474,16 +504,21 @@ TEST_P(HostPipeTest, BlockingReadOpenRestartsAfterSignalWithSaRestart) {
   const auto restore_sigaction =
       ASSERT_NO_ERRNO_AND_VALUE(HandleSIGUSR1(SA_RESTART));
 
-  // Signal the reader until the handler has run 3 times, 100 ms apart, so
-  // that a signal very likely interrupts the open. Then open a writer. With
-  // SA_RESTART, the open must go on after each handler and return the FD.
+  // Signal the reader, each time a poke finds it in an interruptible sleep in
+  // open(2), until the handler has run kSignals times. Then open a writer.
+  // With SA_RESTART, the open must go on after each handler and return the FD.
   constexpr int kSignals = 3;
-  int pokes = 0;
+  std::atomic<bool> in_open{false};
   FileDescriptor writer;
   EXPECT_TRUE(ReturnsInTime(
-      kSignalWait, [&] { EXPECT_NO_ERRNO(Open(path, O_RDONLY)); },
+      kSignalWait,
+      [&] {
+        in_open = true;
+        EXPECT_NO_ERRNO(Open(path, O_RDONLY));
+        in_open = false;
+      },
       [&](pid_t tid) {
-        if (++pokes < kPokesBeforeWriterOpens) {
+        if (!in_open || !InInterruptibleSleep(tid)) {
           return;
         }
         if (sigusr1_count < kSignals) {
@@ -494,6 +529,8 @@ TEST_P(HostPipeTest, BlockingReadOpenRestartsAfterSignalWithSaRestart) {
       }))
       << "open(O_RDONLY) did not return after the signals and a writer";
   EXPECT_GE(sigusr1_count, kSignals);
+  EXPECT_GE(writer.get(), 0)
+      << "no writer opened while the reader slept in open(2)";
 }
 
 TEST_P(HostPipeTest, BlockingReadOpenRestartsAfterStopAndContinue) {
