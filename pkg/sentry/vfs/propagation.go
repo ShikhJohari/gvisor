@@ -121,10 +121,22 @@ func (vfs *VirtualFilesystem) SetMountPropagationAt(ctx context.Context, creds *
 	if propFlag&^propagationFlags != 0 || !bits.IsPowerOfTwo(propFlag) {
 		return linuxerr.EINVAL
 	}
-	return vfs.SetMountPropagation(vd.mount, propFlag, recursive)
+	vfs.lockMounts()
+	defer vfs.unlockMounts(ctx)
+	mnt := vd.mount
+	if mnt.umounted || mnt.ns == nil {
+		return linuxerr.EINVAL
+	}
+	// The mount may be in another mount namespace, reached through a file
+	// descriptor or /proc/[pid]/root.
+	if !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, mnt.ns.Owner) {
+		return linuxerr.EPERM
+	}
+	return vfs.setMountPropagationLocked(mnt, propFlag, recursive)
 }
 
-// SetMountPropagation changes the propagation type of the mount.
+// SetMountPropagation changes the propagation type of the mount. It does no
+// permission or mount namespace checks.
 func (vfs *VirtualFilesystem) SetMountPropagation(mnt *Mount, propFlag uint32, recursive bool) error {
 	vfs.lockMounts()
 	defer vfs.unlockMounts(context.Background())
