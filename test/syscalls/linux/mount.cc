@@ -867,18 +867,15 @@ TEST(MountTest, MountMoveUnbindableTree) {
       ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(parent.path()));
   auto tree_mnt = ASSERT_NO_ERRNO_AND_VALUE(
       Mount("", tree.path(), kTmpfs, 0, "", MNT_DETACH));
-  auto const mid =
-      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(tree.path()));
+  auto mid = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(tree.path()));
   auto mid_mnt = ASSERT_NO_ERRNO_AND_VALUE(
       Mount("", mid.path(), kTmpfs, 0, "", MNT_DETACH));
-  auto const leaf =
-      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(mid.path()));
+  auto leaf = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(mid.path()));
   auto leaf_mnt = ASSERT_NO_ERRNO_AND_VALUE(
       Mount("", leaf.path(), kTmpfs, 0, "", MNT_DETACH));
   ASSERT_THAT(mount("", leaf.path().c_str(), "", MS_UNBINDABLE, nullptr),
               SyscallSucceeds());
-  auto const self_dst =
-      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(tree.path()));
+  auto self_dst = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(tree.path()));
 
   auto const shared =
       ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(parent.path()));
@@ -910,6 +907,11 @@ TEST(MountTest, MountMoveUnbindableTree) {
   ASSERT_THAT(mount(tree.path().c_str(), private_dst.path().c_str(), "",
                     MS_MOVE, nullptr),
               SyscallSucceeds());
+  // mid, leaf and self_dst moved with the tmpfs at tree. The unmount of that
+  // tmpfs at private_dst removes them.
+  const std::string mid_path = mid.release();
+  const std::string leaf_path = leaf.release();
+  const std::string self_dst_path = self_dst.release();
   leaf_mnt.Release();
   mid_mnt.Release();
   tree_mnt.Release();
@@ -918,7 +920,7 @@ TEST(MountTest, MountMoveUnbindableTree) {
                 SyscallSucceeds());
   });
   const std::string moved_leaf =
-      JoinPath(private_dst.path(), Basename(mid.path()), Basename(leaf.path()));
+      JoinPath(private_dst.path(), Basename(mid_path), Basename(leaf_path));
   EXPECT_THAT(IsUnbindable(moved_leaf), IsPosixErrorOkAndHolds(true));
   ExpectUnbindableMountsArePrivate();
 
@@ -927,7 +929,7 @@ TEST(MountTest, MountMoveUnbindableTree) {
               SyscallSucceeds());
   EXPECT_THAT(
       mount(private_dst.path().c_str(),
-            JoinPath(private_dst.path(), Basename(self_dst.path())).c_str(), "",
+            JoinPath(private_dst.path(), Basename(self_dst_path)).c_str(), "",
             MS_MOVE, nullptr),
       SyscallFailsWithErrno(ELOOP));
 }
