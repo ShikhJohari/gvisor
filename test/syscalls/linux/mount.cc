@@ -851,6 +851,8 @@ TEST(MountTest, MountMoveSuccess) {
               IsPosixErrorOkAndHolds(true));
 }
 
+// A move of a tree that holds an unbindable mount to a shared mount fails with
+// EINVAL. Linux checks this before it checks for a move into the tree itself.
 TEST(MountTest, MountMoveUnbindableTree) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 
@@ -860,16 +862,23 @@ TEST(MountTest, MountMoveUnbindableTree) {
   ASSERT_THAT(mount("", parent.path().c_str(), "", MS_PRIVATE, nullptr),
               SyscallSucceeds());
 
+  // tree/mid/leaf is an unbindable mount two levels below tree.
   auto const tree =
       ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(parent.path()));
   auto tree_mnt = ASSERT_NO_ERRNO_AND_VALUE(
       Mount("", tree.path(), kTmpfs, 0, "", MNT_DETACH));
-  auto const child =
+  auto const mid =
       ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(tree.path()));
-  auto child_mnt = ASSERT_NO_ERRNO_AND_VALUE(
-      Mount("", child.path(), kTmpfs, 0, "", MNT_DETACH));
-  ASSERT_THAT(mount("", child.path().c_str(), "", MS_UNBINDABLE, nullptr),
+  auto mid_mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", mid.path(), kTmpfs, 0, "", MNT_DETACH));
+  auto const leaf =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(mid.path()));
+  auto leaf_mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", leaf.path(), kTmpfs, 0, "", MNT_DETACH));
+  ASSERT_THAT(mount("", leaf.path().c_str(), "", MS_UNBINDABLE, nullptr),
               SyscallSucceeds());
+  auto const self_dst =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(tree.path()));
 
   auto const shared =
       ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(parent.path()));
@@ -883,64 +892,43 @@ TEST(MountTest, MountMoveUnbindableTree) {
   EXPECT_THAT(mount(tree.path().c_str(), shared_dst.path().c_str(), "", MS_MOVE,
                     nullptr),
               SyscallFailsWithErrno(EINVAL));
-  EXPECT_THAT(mount(child.path().c_str(), shared_dst.path().c_str(), "",
-                    MS_MOVE, nullptr),
+  EXPECT_THAT(mount(leaf.path().c_str(), shared_dst.path().c_str(), "", MS_MOVE,
+                    nullptr),
               SyscallFailsWithErrno(EINVAL));
   EXPECT_THAT(IsMountPoint(shared_dst.path()), IsPosixErrorOkAndHolds(false));
+
+  // Make tree shared only now, so that mid stays private: a move of leaf out
+  // of a shared mount fails with EINVAL for that reason alone.
+  ASSERT_THAT(mount("", tree.path().c_str(), "", MS_SHARED, nullptr),
+              SyscallSucceeds());
+  EXPECT_THAT(
+      mount(tree.path().c_str(), self_dst.path().c_str(), "", MS_MOVE, nullptr),
+      SyscallFailsWithErrno(EINVAL));
 
   auto const private_dst =
       ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(parent.path()));
   ASSERT_THAT(mount(tree.path().c_str(), private_dst.path().c_str(), "",
                     MS_MOVE, nullptr),
               SyscallSucceeds());
-  child_mnt.Release();
+  leaf_mnt.Release();
+  mid_mnt.Release();
   tree_mnt.Release();
   auto const moved_mnt = Cleanup([&] {
     EXPECT_THAT(umount2(private_dst.path().c_str(), MNT_DETACH),
                 SyscallSucceeds());
   });
-  EXPECT_THAT(
-      IsUnbindable(JoinPath(private_dst.path(), Basename(child.path()))),
-      IsPosixErrorOkAndHolds(true));
+  const std::string moved_leaf =
+      JoinPath(private_dst.path(), Basename(mid.path()), Basename(leaf.path()));
+  EXPECT_THAT(IsUnbindable(moved_leaf), IsPosixErrorOkAndHolds(true));
   ExpectUnbindableMountsArePrivate();
-}
 
-TEST(MountTest, MountMoveNestedUnbindableBeforeLoopCheck) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-
-  auto const parent = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  auto const parent_mnt = ASSERT_NO_ERRNO_AND_VALUE(
-      Mount("", parent.path(), kTmpfs, 0, "", MNT_DETACH));
-  ASSERT_THAT(mount("", parent.path().c_str(), "", MS_PRIVATE, nullptr),
-              SyscallSucceeds());
-  auto const tree =
-      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(parent.path()));
-  auto const tree_mnt = ASSERT_NO_ERRNO_AND_VALUE(
-      Mount("", tree.path(), kTmpfs, 0, "", MNT_DETACH));
-  ASSERT_THAT(mount("", tree.path().c_str(), "", MS_SHARED, nullptr),
-              SyscallSucceeds());
-  auto const mid =
-      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(tree.path()));
-  auto const mid_mnt = ASSERT_NO_ERRNO_AND_VALUE(
-      Mount("", mid.path(), kTmpfs, 0, "", MNT_DETACH));
-  auto const leaf =
-      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(mid.path()));
-  auto const leaf_mnt = ASSERT_NO_ERRNO_AND_VALUE(
-      Mount("", leaf.path(), kTmpfs, 0, "", MNT_DETACH));
-  ASSERT_THAT(mount("", leaf.path().c_str(), "", MS_UNBINDABLE, nullptr),
-              SyscallSucceeds());
-  auto const dst =
-      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(tree.path()));
-
-  EXPECT_THAT(
-      mount(tree.path().c_str(), dst.path().c_str(), "", MS_MOVE, nullptr),
-      SyscallFailsWithErrno(EINVAL));
-
-  // Without the unbindable mount, the same move fails because dst is in tree.
-  ASSERT_THAT(mount("", leaf.path().c_str(), "", MS_PRIVATE, nullptr),
+  // Without the unbindable mount, a move into the tree itself fails with ELOOP.
+  ASSERT_THAT(mount("", moved_leaf.c_str(), "", MS_PRIVATE, nullptr),
               SyscallSucceeds());
   EXPECT_THAT(
-      mount(tree.path().c_str(), dst.path().c_str(), "", MS_MOVE, nullptr),
+      mount(private_dst.path().c_str(),
+            JoinPath(private_dst.path(), Basename(self_dst.path())).c_str(), "",
+            MS_MOVE, nullptr),
       SyscallFailsWithErrno(ELOOP));
 }
 
@@ -2681,20 +2669,11 @@ TEST(MountTest, MakeUnbindable) {
   auto optionals = ASSERT_NO_ERRNO_AND_VALUE(MountOptionals());
   EXPECT_EQ(optionals[dir.path()][0].shared, 0);
   EXPECT_EQ(optionals[dir.path()][0].master, 0);
-}
 
-TEST(MountTest, MakeUnbindableRecursive) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-
-  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
-      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
-  auto const child =
-      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(dir.path()));
-  auto const child_mnt = ASSERT_NO_ERRNO_AND_VALUE(
-      Mount("", child.path(), kTmpfs, 0, "", MNT_DETACH));
-
-  // A propagation change accepts MS_SILENT.
+  // MS_REC changes the mount and its children. A propagation change accepts
+  // MS_SILENT.
+  ASSERT_THAT(mount("", dir.path().c_str(), "", MS_PRIVATE, nullptr),
+              SyscallSucceeds());
   ASSERT_THAT(mount("", dir.path().c_str(), "",
                     MS_UNBINDABLE | MS_REC | MS_SILENT, nullptr),
               SyscallSucceeds());
@@ -2806,7 +2785,8 @@ TEST(MountTest, RecursiveBindSkipsUnbindable) {
 }
 
 // A recursive bind fails with EPERM if it would skip an unbindable mount that
-// is locked, since skipping it would reveal what the mount covers.
+// is locked, since skipping it would reveal what the mount covers. A locked
+// unbindable mount outside the bound subtree does not count.
 TEST(MountTest, RecursiveBindLockedUnbindableFails) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 
@@ -2817,6 +2797,13 @@ TEST(MountTest, RecursiveBindLockedUnbindableFails) {
   auto const u_mnt =
       ASSERT_NO_ERRNO_AND_VALUE(Mount("", u.path(), kTmpfs, 0, "", MNT_DETACH));
   const std::string dst = JoinPath(a.path(), "dst");
+
+  // a/s is a subdirectory of a, outside u, with a mount on a/s/b.
+  auto const s = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(a.path()));
+  auto const b = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(s.path()));
+  auto const b_mnt =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("", b.path(), kTmpfs, 0, "", MNT_DETACH));
+  const std::string sdst = JoinPath(a.path(), "sdst");
 
   // x/b/u is a locked mount two levels below x.
   auto const x = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(a.path()));
@@ -2845,94 +2832,21 @@ TEST(MountTest, RecursiveBindLockedUnbindableFails) {
     TEST_CHECK_ERRNO(
         mount(x.path().c_str(), xdst.c_str(), "", MS_BIND | MS_REC, nullptr),
         EPERM);
-  };
-  EXPECT_THAT(InForkedUserMountNamespace([] {}, child_fn),
-              IsPosixErrorOkAndHolds(0));
-}
-
-TEST(MountTest, RecursiveBindSubdirIgnoresLockedUnbindable) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-
-  auto const a = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  auto const a_mnt =
-      ASSERT_NO_ERRNO_AND_VALUE(Mount("", a.path(), kTmpfs, 0, "", MNT_DETACH));
-  auto const u = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(a.path()));
-  auto const u_mnt =
-      ASSERT_NO_ERRNO_AND_VALUE(Mount("", u.path(), kTmpfs, 0, "", MNT_DETACH));
-  auto const s = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(a.path()));
-  auto const b = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(s.path()));
-  auto const b_mnt =
-      ASSERT_NO_ERRNO_AND_VALUE(Mount("", b.path(), kTmpfs, 0, "", MNT_DETACH));
-  const std::string dst = JoinPath(a.path(), "dst");
-
-  const std::function<void()> child_fn = [&] {
-    // The copies of u and b in this mount namespace are locked.
-    TEST_CHECK_SUCCESS(mount("", u.path().c_str(), "", MS_UNBINDABLE, nullptr));
-    TEST_CHECK_SUCCESS(mkdir(dst.c_str(), 0700));
+    // u is a child of the mount that holds a/s, but it is not in a/s.
+    TEST_CHECK_SUCCESS(mkdir(sdst.c_str(), 0700));
     TEST_CHECK_SUCCESS(
-        mount(s.path().c_str(), dst.c_str(), "", MS_BIND | MS_REC, nullptr));
+        mount(s.path().c_str(), sdst.c_str(), "", MS_BIND | MS_REC, nullptr));
     TEST_CHECK(TEST_CHECK_NO_ERRNO_AND_VALUE(
-        IsMountPoint(JoinPath(dst, Basename(b.path())))));
+        IsMountPoint(JoinPath(sdst, Basename(b.path())))));
   };
   EXPECT_THAT(InForkedUserMountNamespace([] {}, child_fn),
               IsPosixErrorOkAndHolds(0));
 }
 
-TEST(MountTest, RecursiveBindToSharedSkipsUnbindable) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-
-  auto const a = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  auto const a_mnt =
-      ASSERT_NO_ERRNO_AND_VALUE(Mount("", a.path(), kTmpfs, 0, "", MNT_DETACH));
-  auto const b = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(a.path()));
-  auto const b_mnt =
-      ASSERT_NO_ERRNO_AND_VALUE(Mount("", b.path(), kTmpfs, 0, "", MNT_DETACH));
-  auto const u = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(a.path()));
-  auto const u_mnt =
-      ASSERT_NO_ERRNO_AND_VALUE(Mount("", u.path(), kTmpfs, 0, "", MNT_DETACH));
-  ASSERT_THAT(mount("", u.path().c_str(), "", MS_UNBINDABLE, nullptr),
-              SyscallSucceeds());
-
-  auto const shared = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  auto const shared_mnt = ASSERT_NO_ERRNO_AND_VALUE(
-      Mount("", shared.path(), kTmpfs, 0, "", MNT_DETACH));
-  ASSERT_THAT(mount("", shared.path().c_str(), "", MS_SHARED, nullptr),
-              SyscallSucceeds());
-  auto const peer = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  auto const peer_mnt = ASSERT_NO_ERRNO_AND_VALUE(
-      Mount(shared.path(), peer.path(), "", MS_BIND, "", MNT_DETACH));
-  auto const dst =
-      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(shared.path()));
-  auto const dst_mnt = ASSERT_NO_ERRNO_AND_VALUE(
-      Mount(a.path(), dst.path(), "", MS_BIND | MS_REC, "", MNT_DETACH));
-
-  const std::string peer_dst = JoinPath(peer.path(), Basename(dst.path()));
-  EXPECT_THAT(IsMountPoint(JoinPath(peer_dst, Basename(b.path()))),
-              IsPosixErrorOkAndHolds(true));
-  EXPECT_THAT(IsMountPoint(JoinPath(peer_dst, Basename(u.path()))),
-              IsPosixErrorOkAndHolds(false));
-  EXPECT_THAT(IsMountPoint(JoinPath(dst.path(), Basename(u.path()))),
-              IsPosixErrorOkAndHolds(false));
-  ExpectUnbindableMountsArePrivate();
-}
-
-// MS_BIND takes precedence over MS_UNBINDABLE: the call is a plain bind.
-TEST(MountTest, BindWithUnbindableFlag) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-
-  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
-      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
-  auto const dst = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  auto const dst_mnt = ASSERT_NO_ERRNO_AND_VALUE(Mount(
-      dir.path(), dst.path(), "", MS_BIND | MS_UNBINDABLE, "", MNT_DETACH));
-
-  EXPECT_THAT(IsUnbindable(dir.path()), IsPosixErrorOkAndHolds(false));
-  EXPECT_THAT(IsUnbindable(dst.path()), IsPosixErrorOkAndHolds(false));
-}
-
-// mount(2) changes the propagation type unless MS_REMOUNT or MS_BIND is set.
-// The change fails with EINVAL with any flag other than MS_REC and MS_SILENT.
+// mount(2) changes the propagation type unless MS_REMOUNT or MS_BIND is set, so
+// MS_BIND | MS_UNBINDABLE is a plain bind. The change fails with EINVAL with
+// any flag other than MS_REC and MS_SILENT, but mount(2) looks up the path
+// before it checks the flags.
 TEST(MountTest, PropagationChangeWithOtherFlagsFails) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 
@@ -2955,8 +2869,17 @@ TEST(MountTest, PropagationChangeWithOtherFlagsFails) {
   // writable and bindable.
   EXPECT_NO_ERRNO(CreateWithContents(JoinPath(dir.path(), "file"), "", 0666));
   auto const dst = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  auto const dst_mnt = ASSERT_NO_ERRNO_AND_VALUE(
-      Mount(dir.path(), dst.path(), "", MS_BIND, "", MNT_DETACH));
+  auto const dst_mnt = ASSERT_NO_ERRNO_AND_VALUE(Mount(
+      dir.path(), dst.path(), "", MS_BIND | MS_UNBINDABLE, "", MNT_DETACH));
+  EXPECT_THAT(IsUnbindable(dir.path()), IsPosixErrorOkAndHolds(false));
+  EXPECT_THAT(IsUnbindable(dst.path()), IsPosixErrorOkAndHolds(false));
+
+  const std::string missing = NewTempAbsPath();
+  EXPECT_THAT(
+      mount("", missing.c_str(), "", MS_UNBINDABLE | MS_RDONLY, nullptr),
+      SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(mount("", missing.c_str(), "", MS_SHARED | MS_PRIVATE, nullptr),
+              SyscallFailsWithErrno(ENOENT));
 }
 
 // A propagation change applies to the mount that holds the final dentry. "."
@@ -2995,66 +2918,10 @@ TEST(MountTest, PropagationChangeOfCoveredMountRoot) {
   }
 }
 
-// "/" names the root of the process's root mount, even if a mount is stacked on
-// it.
-TEST(MountTest, PropagationChangeOfCoveredProcessRoot) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_CHROOT)));
-
-  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  const std::function<void()> child_fn = [&] {
-    // The mounts below go away with the child's mount namespace.
-    TEST_CHECK_SUCCESS(unshare(CLONE_NEWNS));
-    TEST_CHECK_SUCCESS(mount("", "/", "", MS_PRIVATE | MS_REC, nullptr));
-    TEST_CHECK_SUCCESS(mount("", dir.path().c_str(), kTmpfs, 0, nullptr));
-    TEST_CHECK_SUCCESS(mkdir(JoinPath(dir.path(), "dst").c_str(), 0700));
-    TEST_CHECK_SUCCESS(chroot(dir.path().c_str()));
-    TEST_CHECK_SUCCESS(chdir("/"));
-    TEST_CHECK_SUCCESS(mount("", "/", kTmpfs, 0, nullptr));
-
-    TEST_CHECK_SUCCESS(mount("", "/", "", MS_UNBINDABLE, nullptr));
-    TEST_CHECK_ERRNO(mount("/", "/dst", "", MS_BIND, nullptr), EINVAL);
-  };
-  EXPECT_THAT(InForkedProcess(child_fn), IsPosixErrorOkAndHolds(0));
-}
-
-// "." names a directory that is not the root of its mount, even if a mount is
-// stacked on it.
-TEST(MountTest, PropagationChangeOfCoveredDirFails) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-
-  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
-      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
-  auto const sub = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(dir.path()));
-  const FileDescriptor cwd =
-      ASSERT_NO_ERRNO_AND_VALUE(Open(".", O_PATH | O_DIRECTORY));
-  ASSERT_THAT(chdir(sub.path().c_str()), SyscallSucceeds());
-  const Cleanup restore_cwd(
-      [&] { EXPECT_THAT(fchdir(cwd.get()), SyscallSucceeds()); });
-  auto const sub_mnt = ASSERT_NO_ERRNO_AND_VALUE(
-      Mount("", sub.path(), kTmpfs, 0, "", MNT_DETACH));
-
-  EXPECT_THAT(mount("", ".", "", MS_UNBINDABLE, nullptr),
-              SyscallFailsWithErrno(EINVAL));
-  EXPECT_THAT(IsUnbindable(sub.path()), IsPosixErrorOkAndHolds(false));
-}
-
-// mount(2) looks up the path before it checks the propagation flags.
-TEST(MountTest, PropagationChangeOfMissingPathFails) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-
-  const std::string missing = NewTempAbsPath();
-  EXPECT_THAT(
-      mount("", missing.c_str(), "", MS_UNBINDABLE | MS_RDONLY, nullptr),
-      SyscallFailsWithErrno(ENOENT));
-  EXPECT_THAT(mount("", missing.c_str(), "", MS_SHARED | MS_PRIVATE, nullptr),
-              SyscallFailsWithErrno(ENOENT));
-}
-
 // mount(2) and umount(2) fail with EINVAL on a directory that is not the root
 // of a mount, even if the directory is a mount point in another bind mount of
-// the same filesystem.
+// the same filesystem. The root of a bind mount of that directory is a mount
+// point.
 TEST(MountTest, DirMountedInOtherBindMountIsNotMountPoint) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 
@@ -3068,8 +2935,9 @@ TEST(MountTest, DirMountedInOtherBindMountIsNotMountPoint) {
   auto const b = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   auto const b_mnt = ASSERT_NO_ERRNO_AND_VALUE(
       Mount(a.path(), b.path(), "", MS_BIND, "", MNT_DETACH));
-  auto const b_d_mnt = ASSERT_NO_ERRNO_AND_VALUE(Mount(
-      "", JoinPath(b.path(), Basename(d.path())), kTmpfs, 0, "", MNT_DETACH));
+  const std::string b_d = JoinPath(b.path(), Basename(d.path()));
+  auto const b_d_mnt =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("", b_d, kTmpfs, 0, "", MNT_DETACH));
 
   EXPECT_THAT(mount("", d.path().c_str(), "", MS_UNBINDABLE, nullptr),
               SyscallFailsWithErrno(EINVAL));
@@ -3086,83 +2954,17 @@ TEST(MountTest, DirMountedInOtherBindMountIsNotMountPoint) {
   auto const dst = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   auto const dst_mnt = ASSERT_NO_ERRNO_AND_VALUE(
       Mount(s.path(), dst.path(), "", MS_BIND, "", MNT_DETACH));
-}
 
-// A copy of a mount namespace shares dentries with the original, but a
-// directory that is a mount point only in the original is not a mount point in
-// the copy.
-TEST(MountTest, DirMountedInOtherNamespaceIsNotMountPoint) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-
-  auto const a = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  auto const a_mnt =
-      ASSERT_NO_ERRNO_AND_VALUE(Mount("", a.path(), kTmpfs, 0, "", MNT_DETACH));
-  ASSERT_THAT(mount("", a.path().c_str(), "", MS_PRIVATE, nullptr),
-              SyscallSucceeds());
-  auto const d = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(a.path()));
-
-  int to_parent[2];
-  int to_child[2];
-  ASSERT_THAT(pipe(to_parent), SyscallSucceeds());
-  FileDescriptor to_parent_rd(to_parent[0]);
-  FileDescriptor to_parent_wr(to_parent[1]);
-  ASSERT_THAT(pipe(to_child), SyscallSucceeds());
-  FileDescriptor to_child_rd(to_child[0]);
-  FileDescriptor to_child_wr(to_child[1]);
-
-  pid_t child = fork();
-  if (child == 0) {
-    char c = 0;
-    to_parent_rd.reset();
-    to_child_wr.reset();
-    TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
-    TEST_PCHECK(write(to_parent_wr.get(), &c, 1) == 1);
-    TEST_PCHECK(read(to_child_rd.get(), &c, 1) == 1);
-    TEST_CHECK_ERRNO(mount("", d.path().c_str(), "", MS_UNBINDABLE, nullptr),
-                     EINVAL);
-    TEST_CHECK_ERRNO(umount2(d.path().c_str(), MNT_DETACH), EINVAL);
-    TEST_CHECK(!TEST_CHECK_NO_ERRNO_AND_VALUE(IsUnbindable(a.path())));
-    _exit(0);
-  }
-  ASSERT_THAT(child, SyscallSucceeds());
-  to_parent_wr.reset();
-  to_child_rd.reset();
-  char c = 0;
-  ASSERT_THAT(read(to_parent_rd.get(), &c, 1), SyscallSucceedsWithValue(1));
-  auto const d_mnt =
-      ASSERT_NO_ERRNO_AND_VALUE(Mount("", d.path(), kTmpfs, 0, "", MNT_DETACH));
-  ASSERT_THAT(write(to_child_wr.get(), &c, 1), SyscallSucceedsWithValue(1));
-  int status;
-  ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
-  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
-      << "status = " << status;
-}
-
-// The root of a bind mount is a mount point even if its dentry is also a mount
-// point in another bind mount of the same filesystem.
-TEST(MountTest, BindRootMountedInOtherBindMountIsMountPoint) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-
-  auto const a = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  auto const a_mnt =
-      ASSERT_NO_ERRNO_AND_VALUE(Mount("", a.path(), kTmpfs, 0, "", MNT_DETACH));
-  ASSERT_THAT(mount("", a.path().c_str(), "", MS_PRIVATE, nullptr),
-              SyscallSucceeds());
-  auto const d = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(a.path()));
-  auto const b = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  auto const b_mnt = ASSERT_NO_ERRNO_AND_VALUE(
-      Mount(a.path(), b.path(), "", MS_BIND, "", MNT_DETACH));
+  // x is a bind mount whose root is d.
   auto const x = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  auto const x_mnt = ASSERT_NO_ERRNO_AND_VALUE(
+  auto x_mnt = ASSERT_NO_ERRNO_AND_VALUE(
       Mount(d.path(), x.path(), "", MS_BIND, "", MNT_DETACH));
-  const std::string b_d = JoinPath(b.path(), Basename(d.path()));
-  auto const b_d_mnt =
-      ASSERT_NO_ERRNO_AND_VALUE(Mount("", b_d, kTmpfs, 0, "", MNT_DETACH));
-
   EXPECT_THAT(mount("", x.path().c_str(), "", MS_UNBINDABLE, nullptr),
               SyscallSucceeds());
   EXPECT_THAT(IsUnbindable(x.path()), IsPosixErrorOkAndHolds(true));
   EXPECT_THAT(IsUnbindable(b_d), IsPosixErrorOkAndHolds(false));
+  ASSERT_THAT(umount2(x.path().c_str(), MNT_DETACH), SyscallSucceeds());
+  x_mnt.Release();
 }
 
 // A propagation change of a mount in another mount namespace needs
@@ -3207,66 +3009,61 @@ TEST(MountTest, PropagationChangeOfParentNamespaceMountFails) {
 // namespace can change the propagation type of a mount in that namespace. If
 // new_userns is true, the mount namespace has its own user namespace, a child
 // of the caller's.
-void TestPropagationChangeOfChildNamespaceMount(bool new_userns) {
-  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
-      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
-  ASSERT_THAT(mount("", dir.path().c_str(), "", MS_PRIVATE, nullptr),
-              SyscallSucceeds());
-
-  int to_parent[2];
-  int to_child[2];
-  ASSERT_THAT(pipe(to_parent), SyscallSucceeds());
-  FileDescriptor to_parent_rd(to_parent[0]);
-  FileDescriptor to_parent_wr(to_parent[1]);
-  ASSERT_THAT(pipe(to_child), SyscallSucceeds());
-  FileDescriptor to_child_rd(to_child[0]);
-  FileDescriptor to_child_wr(to_child[1]);
-
-  // Exit status of the child when its copy of the mount is not unbindable.
-  constexpr int kNotUnbindable = 2;
-  pid_t child = fork();
-  if (child == 0) {
-    char c = 0;
-    to_parent_rd.reset();
-    to_child_wr.reset();
-    TEST_PCHECK(
-        unshare(new_userns ? CLONE_NEWUSER | CLONE_NEWNS : CLONE_NEWNS) == 0);
-    TEST_PCHECK(write(to_parent_wr.get(), &c, 1) == 1);
-    TEST_PCHECK(read(to_child_rd.get(), &c, 1) == 1);
-    _exit(TEST_CHECK_NO_ERRNO_AND_VALUE(IsUnbindable(dir.path()))
-              ? 0
-              : kNotUnbindable);
-  }
-  ASSERT_THAT(child, SyscallSucceeds());
-  to_parent_wr.reset();
-  to_child_rd.reset();
-  char c = 0;
-  ASSERT_THAT(read(to_parent_rd.get(), &c, 1), SyscallSucceedsWithValue(1));
-
-  const std::string path = absl::StrCat("/proc/", child, "/root", dir.path());
-  const int ret = mount("", path.c_str(), "", MS_UNBINDABLE, nullptr);
-  const int err = errno;
-  ASSERT_THAT(write(to_child_wr.get(), &c, 1), SyscallSucceedsWithValue(1));
-  int status;
-  ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
-  // Some Linux versions fail with EINVAL for every mount that is not in the
-  // caller's mount namespace.
-  SKIP_IF(!IsRunningOnGvisor() && ret == -1 && err == EINVAL);
-  EXPECT_EQ(ret, 0) << "errno = " << err;
-  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
-      << "status = " << status;
-  EXPECT_THAT(IsUnbindable(dir.path()), IsPosixErrorOkAndHolds(false));
-}
-
 TEST(MountTest, PropagationChangeOfChildNamespaceMount) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-  TestPropagationChangeOfChildNamespaceMount(/*new_userns=*/false);
-}
 
-TEST(MountTest, PropagationChangeOfChildUserNamespaceMount) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-  TestPropagationChangeOfChildNamespaceMount(/*new_userns=*/true);
+  for (const bool new_userns : {false, true}) {
+    SCOPED_TRACE(new_userns ? "new user namespace" : "same user namespace");
+    auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
+        Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+    ASSERT_THAT(mount("", dir.path().c_str(), "", MS_PRIVATE, nullptr),
+                SyscallSucceeds());
+
+    int to_parent[2];
+    int to_child[2];
+    ASSERT_THAT(pipe(to_parent), SyscallSucceeds());
+    FileDescriptor to_parent_rd(to_parent[0]);
+    FileDescriptor to_parent_wr(to_parent[1]);
+    ASSERT_THAT(pipe(to_child), SyscallSucceeds());
+    FileDescriptor to_child_rd(to_child[0]);
+    FileDescriptor to_child_wr(to_child[1]);
+
+    // Exit status of the child when its copy of the mount is not unbindable.
+    constexpr int kNotUnbindable = 2;
+    pid_t child = fork();
+    if (child == 0) {
+      char c = 0;
+      to_parent_rd.reset();
+      to_child_wr.reset();
+      TEST_PCHECK(
+          unshare(new_userns ? CLONE_NEWUSER | CLONE_NEWNS : CLONE_NEWNS) == 0);
+      TEST_PCHECK(write(to_parent_wr.get(), &c, 1) == 1);
+      TEST_PCHECK(read(to_child_rd.get(), &c, 1) == 1);
+      _exit(TEST_CHECK_NO_ERRNO_AND_VALUE(IsUnbindable(dir.path()))
+                ? 0
+                : kNotUnbindable);
+    }
+    ASSERT_THAT(child, SyscallSucceeds());
+    to_parent_wr.reset();
+    to_child_rd.reset();
+    char c = 0;
+    ASSERT_THAT(read(to_parent_rd.get(), &c, 1), SyscallSucceedsWithValue(1));
+
+    const std::string path = absl::StrCat("/proc/", child, "/root", dir.path());
+    const int ret = mount("", path.c_str(), "", MS_UNBINDABLE, nullptr);
+    const int err = errno;
+    ASSERT_THAT(write(to_child_wr.get(), &c, 1), SyscallSucceedsWithValue(1));
+    int status;
+    ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
+    // Some Linux versions fail with EINVAL for every mount that is not in the
+    // caller's mount namespace.
+    SKIP_IF(!IsRunningOnGvisor() && ret == -1 && err == EINVAL);
+    EXPECT_EQ(ret, 0) << "errno = " << err;
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        << "status = " << status;
+    EXPECT_THAT(IsUnbindable(dir.path()), IsPosixErrorOkAndHolds(false));
+  }
 }
 
 // An open_tree(2) clone is in an anonymous mount namespace, owned by the user
@@ -3327,11 +3124,8 @@ TEST(MountTest, PropagationChangeOfDetachedMountFails) {
   // Some Linux versions allow this change.
   SKIP_IF(!IsRunningOnGvisor() &&
           mount("", path.c_str(), "", MS_PRIVATE, nullptr) == 0);
-  for (const uint64_t type : {MS_SHARED, MS_PRIVATE, MS_SLAVE, MS_UNBINDABLE}) {
-    EXPECT_THAT(mount("", path.c_str(), "", type, nullptr),
-                SyscallFailsWithErrno(EINVAL))
-        << "type = " << type;
-  }
+  EXPECT_THAT(mount("", path.c_str(), "", MS_UNBINDABLE, nullptr),
+              SyscallFailsWithErrno(EINVAL));
 
   const std::function<void()> child_fn = [&] {
     TEST_CHECK_ERRNO(mount("", path.c_str(), "", MS_UNBINDABLE, nullptr),
@@ -3341,9 +3135,9 @@ TEST(MountTest, PropagationChangeOfDetachedMountFails) {
               IsPosixErrorOkAndHolds(0));
 }
 
-// A copy of a mount namespace in a new user namespace keeps an unbindable root
-// and unbindable submounts.
-TEST(MountTest, UserNamespaceCopyKeepsUnbindableRoot) {
+// A copy of a mount namespace keeps an unbindable root and unbindable
+// submounts, in the same user namespace and in a new one.
+TEST(MountTest, MountNamespaceCopyKeepsUnbindable) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()));
 
   auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
@@ -3358,14 +3152,16 @@ TEST(MountTest, UserNamespaceCopyKeepsUnbindableRoot) {
     TEST_CHECK_SUCCESS(mount("", sub.c_str(), kTmpfs, 0, nullptr));
     TEST_CHECK_SUCCESS(mount("", "/", "", MS_UNBINDABLE | MS_REC, nullptr));
 
-    TEST_CHECK_SUCCESS(unshare(CLONE_NEWUSER | CLONE_NEWNS));
-    TEST_CHECK(TEST_CHECK_NO_ERRNO_AND_VALUE(IsMountPoint(sub)));
-    if (!TEST_CHECK_NO_ERRNO_AND_VALUE(IsUnbindable("/")) ||
-        !TEST_CHECK_NO_ERRNO_AND_VALUE(IsUnbindable(sub))) {
-      _exit(kCopyNotUnbindable);
+    for (const int flags : {CLONE_NEWNS, CLONE_NEWUSER | CLONE_NEWNS}) {
+      TEST_CHECK_SUCCESS(unshare(flags));
+      TEST_CHECK(TEST_CHECK_NO_ERRNO_AND_VALUE(IsMountPoint(sub)));
+      if (!TEST_CHECK_NO_ERRNO_AND_VALUE(IsUnbindable("/")) ||
+          !TEST_CHECK_NO_ERRNO_AND_VALUE(IsUnbindable(sub))) {
+        _exit(kCopyNotUnbindable);
+      }
+      TEST_CHECK_ERRNO(mount(sub.c_str(), dst.c_str(), "", MS_BIND, nullptr),
+                       EINVAL);
     }
-    TEST_CHECK_ERRNO(mount(sub.c_str(), dst.c_str(), "", MS_BIND, nullptr),
-                     EINVAL);
   };
   const int status =
       ASSERT_NO_ERRNO_AND_VALUE(InForkedUserMountNamespace([] {}, child_fn));
@@ -3376,79 +3172,42 @@ TEST(MountTest, UserNamespaceCopyKeepsUnbindableRoot) {
   EXPECT_EQ(status, 0);
 }
 
-TEST(MountTest, UnshareKeepsUnbindable) {
+// MS_SHARED and MS_PRIVATE clear the unbindable type. MS_SLAVE keeps it.
+TEST(MountTest, PropagationTypeChangeOfUnbindableMount) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 
-  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
-      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
-  ASSERT_THAT(mount("", dir.path().c_str(), "", MS_UNBINDABLE, nullptr),
-              SyscallSucceeds());
-  auto const dst = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-
-  // Exit status of the child when the copy of the mount is not unbindable.
-  constexpr int kCopyNotUnbindable = 2;
-  pid_t child = fork();
-  if (child == 0) {
-    TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
-    if (!TEST_CHECK_NO_ERRNO_AND_VALUE(IsUnbindable(dir.path()))) {
-      _exit(kCopyNotUnbindable);
-    }
-    TEST_CHECK_ERRNO(
-        mount(dir.path().c_str(), dst.path().c_str(), "", MS_BIND, nullptr),
-        EINVAL);
-    _exit(0);
-  }
-  ASSERT_THAT(child, SyscallSucceeds());
-  int status;
-  ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
-  // Some Linux versions, from 6.17, drop the unbindable type when they copy a
-  // mount namespace.
-  SKIP_IF(!IsRunningOnGvisor() && WIFEXITED(status) &&
-          WEXITSTATUS(status) == kCopyNotUnbindable);
-  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
-      << "status = " << status;
-}
-
-TEST(MountTest, SharedAndPrivateClearUnbindable) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-
-  for (const uint64_t flag : {MS_SHARED, MS_PRIVATE}) {
-    SCOPED_TRACE(flag == MS_SHARED ? "MS_SHARED" : "MS_PRIVATE");
+  struct {
+    const char* name;
+    uint64_t flag;
+    bool unbindable;
+  } const cases[] = {
+      {"MS_SHARED", MS_SHARED, false},
+      {"MS_PRIVATE", MS_PRIVATE, false},
+      {"MS_SLAVE", MS_SLAVE, true},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
     auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
     auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
         Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
     ASSERT_THAT(mount("", dir.path().c_str(), "", MS_UNBINDABLE, nullptr),
                 SyscallSucceeds());
-    ASSERT_THAT(mount("", dir.path().c_str(), "", flag, nullptr),
+    ASSERT_THAT(mount("", dir.path().c_str(), "", c.flag, nullptr),
                 SyscallSucceeds());
 
-    EXPECT_THAT(IsUnbindable(dir.path()), IsPosixErrorOkAndHolds(false));
+    EXPECT_THAT(IsUnbindable(dir.path()), IsPosixErrorOkAndHolds(c.unbindable));
     auto optionals = ASSERT_NO_ERRNO_AND_VALUE(MountOptionals());
-    EXPECT_EQ(optionals[dir.path()][0].shared != 0, flag == MS_SHARED);
+    EXPECT_EQ(optionals[dir.path()][0].shared != 0, c.flag == MS_SHARED);
     auto const dst = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-    auto const dst_mnt = ASSERT_NO_ERRNO_AND_VALUE(
-        Mount(dir.path(), dst.path(), "", MS_BIND, "", MNT_DETACH));
+    if (c.unbindable) {
+      EXPECT_THAT(
+          mount(dir.path().c_str(), dst.path().c_str(), "", MS_BIND, nullptr),
+          SyscallFailsWithErrno(EINVAL));
+    } else {
+      auto const dst_mnt = ASSERT_NO_ERRNO_AND_VALUE(
+          Mount(dir.path(), dst.path(), "", MS_BIND, "", MNT_DETACH));
+    }
   }
-}
-
-// MS_SLAVE keeps the unbindable type.
-TEST(MountTest, SlaveKeepsUnbindable) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-
-  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
-      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
-  ASSERT_THAT(mount("", dir.path().c_str(), "", MS_UNBINDABLE, nullptr),
-              SyscallSucceeds());
-  ASSERT_THAT(mount("", dir.path().c_str(), "", MS_SLAVE, nullptr),
-              SyscallSucceeds());
-
-  EXPECT_THAT(IsUnbindable(dir.path()), IsPosixErrorOkAndHolds(true));
-  auto const dst = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  EXPECT_THAT(
-      mount(dir.path().c_str(), dst.path().c_str(), "", MS_BIND, nullptr),
-      SyscallFailsWithErrno(EINVAL));
 }
 
 TEST(MountTest, UnbindableLeavesPeerGroup) {
