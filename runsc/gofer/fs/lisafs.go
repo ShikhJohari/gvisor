@@ -979,16 +979,13 @@ func (fd *controlFDLisa) Connect(sockType uint32, blocking bool) (int, error) {
 		return -1, unix.ENXIO
 	}
 
-	sock, err := unix.Socket(unix.AF_UNIX, int(sockType), 0)
+	typ := int(sockType)
+	if !blocking {
+		typ |= unix.SOCK_NONBLOCK
+	}
+	sock, err := unix.Socket(unix.AF_UNIX, typ, 0)
 	if err != nil {
 		return -1, err
-	}
-	if !blocking {
-		// The seccomp filter rejects SOCK_NONBLOCK in socket(2) but allows F_SETFL.
-		if err := unix.SetNonblock(sock, true); err != nil {
-			_ = unix.Close(sock)
-			return -1, err
-		}
 	}
 
 	sa := unix.SockaddrUnix{Name: hostPath}
