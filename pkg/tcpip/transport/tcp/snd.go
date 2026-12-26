@@ -1378,7 +1378,7 @@ func (s *sender) isDupAck(seg *segment) bool {
 		// the given connection (TCP.UNA from RFC793).
 		seg.ackNumber == s.SndUna &&
 		// (e) the advertised window in the incoming acknowledgment equals the
-		// advertised window in the last incoming acknowledgment.
+		// send window.
 		s.SndWnd == seg.window
 }
 
@@ -1556,10 +1556,11 @@ func (s *sender) inRecovery() bool {
 }
 
 // handleRcvdSegment is called when a segment is received; it is responsible for
-// updating the send-related state.
+// updating the send-related state. seq is the sequence number of rcvdSeg as it
+// arrived, before the receiver trimmed data that it already had.
 // +checklocks:s.ep.mu
 // +checklocksexclude:s.rtt.rttMutex
-func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+func (s *sender) handleRcvdSegment(rcvdSeg *segment, seq seqnum.Value) {
 	bestRTT := unknownRTT
 
 	// Check if we can extract an RTT measurement from this ack. Measure against
@@ -1646,18 +1647,19 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		s.detectTLPRecovery(ack, rcvdSeg)
 	}
 
-	// Update the send window only from a segment that is not older than the
-	// last segment that updated it. For a segment that acknowledges SND.UNA,
-	// this is the test in RFC 9293 section 3.10.7.4. Unlike RFC 9293, the
-	// sender always takes the window of a segment that acknowledges new data:
-	// a retransmission from the peer can have a sequence number lower than
-	// SND.WL1 and still carry the peer's newest window. The sender keeps no
-	// SND.WL2, because SND.WL2 is always equal to SND.UNA: each segment that
-	// moves SND.UNA forward also updates the window.
+	// Update the send window from a segment that acknowledges new data, or
+	// from a segment that acknowledges SND.UNA and has a SEG.SEQ that is not
+	// lower than SND.WL1. For the second kind, this is the test in RFC 9293
+	// section 3.10.7.4. RFC 9293 also applies that test to a segment that
+	// acknowledges new data, but a retransmission from the peer can have a
+	// SEG.SEQ lower than SND.WL1 and still carry the peer's newest window.
+	// The sender keeps no SND.WL2, because SND.WL2 is always equal to
+	// SND.UNA: each segment that moves SND.UNA forward also updates the
+	// window.
 	if (ack-1).InRange(s.SndUna, s.SndNxt) ||
-		(ack == s.SndUna && !rcvdSeg.sequenceNumber.LessThan(s.SndWL1)) {
+		(ack == s.SndUna && !seq.LessThan(s.SndWL1)) {
 		s.SndWnd = rcvdSeg.window
-		s.SndWL1 = rcvdSeg.sequenceNumber
+		s.SndWL1 = seq
 		// Stop zero window probing when the peer opens its window.
 		if s.zeroWindowProbing && s.SndWnd > 0 {
 			s.disableZeroWindowProbing()
