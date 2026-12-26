@@ -4102,8 +4102,9 @@ func (s *sendWindowTest) checkZeroWindowProbe(d time.Duration, acked int) {
 }
 
 // TestSendWindowIgnoresStaleACK checks that a reordered ACK with a lower
-// SEG.ACK does not open a zero send window, and that a window update with the
-// same SEG.SEQ and SEG.ACK as the last window update does.
+// SEG.ACK does not open a zero send window, that a zero-window reply to a probe
+// does not move the persist timer, and that a window update with the same
+// SEG.SEQ and SEG.ACK as the last window update opens the window.
 func TestSendWindowIgnoresStaleACK(t *testing.T) {
 	s := newSendWindowTest(t, context.TestInitialSequenceNumber, 3*sendWindowMSS, 4*sendWindowMSS)
 	s.write(4 * sendWindowMSS)
@@ -4117,29 +4118,48 @@ func TestSendWindowIgnoresStaleACK(t *testing.T) {
 	s.checkNoData()
 	s.checkZeroWindowProbe(s.rto(), 3*sendWindowMSS)
 
+	// The peer answers the probe with a zero window half an RTO later. The
+	// next probe comes when the persist timer is due.
+	rto := s.rto()
+	s.clock.Advance(rto / 2)
+	s.send(nil, s.peerSeq, 3*sendWindowMSS, 0)
+	s.checkNoData()
+	s.checkZeroWindowProbe(rto-rto/2, 3*sendWindowMSS)
+
 	// The peer opens its window.
 	s.send(nil, s.peerSeq, 3*sendWindowMSS, sendWindowMSS)
 	s.receiveData(3*sendWindowMSS, sendWindowMSS)
 }
 
 // TestSendWindowNotShrunkByStaleACK checks that a window update with the
-// same SEG.ACK opens the send window while data is in flight, and that a
-// reordered ACK with a lower SEG.ACK does not reduce the send window.
+// same SEG.ACK opens the send window while data is in flight, that a newer
+// segment or a segment with the same SEG.SEQ and SEG.ACK can shrink it, and
+// that a reordered ACK with a lower SEG.ACK does not reduce it.
 func TestSendWindowNotShrunkByStaleACK(t *testing.T) {
 	s := newSendWindowTest(t, context.TestInitialSequenceNumber, sendWindowMSS, 9*sendWindowMSS)
 	s.write(3 * sendWindowMSS)
 	s.receiveData(0, sendWindowMSS)
 
 	// The peer opens its window before the first segment arrives.
-	s.send(nil, s.peerSeq, 0, 3*sendWindowMSS)
+	s.send(nil, s.peerSeq, 0, 5*sendWindowMSS)
 	s.receiveData(sendWindowMSS, 2*sendWindowMSS)
 
-	s.send(nil, s.peerSeq, 3*sendWindowMSS, 6*sendWindowMSS)
+	// The peer sends 1 byte, and then shrinks its window with a newer
+	// SEG.SEQ and the same SEG.ACK. Then it shrinks the window again with
+	// the same SEG.SEQ and SEG.ACK.
+	s.send([]byte{1}, s.peerSeq, 0, 5*sendWindowMSS)
+	s.send(nil, s.peerSeq.Add(1), 0, 4*sendWindowMSS)
+	s.send(nil, s.peerSeq.Add(1), 0, 3*sendWindowMSS)
+	s.write(sendWindowMSS)
+	s.checkNoData()
+
+	s.send(nil, s.peerSeq.Add(1), 3*sendWindowMSS, 6*sendWindowMSS)
+	s.receiveData(3*sendWindowMSS, sendWindowMSS)
 
 	// An older ACK with a smaller window arrives late.
-	s.send(nil, s.peerSeq, 2*sendWindowMSS, sendWindowMSS)
-	s.write(6 * sendWindowMSS)
-	s.receiveData(3*sendWindowMSS, 6*sendWindowMSS)
+	s.send(nil, s.peerSeq.Add(1), 2*sendWindowMSS, sendWindowMSS)
+	s.write(5 * sendWindowMSS)
+	s.receiveData(4*sendWindowMSS, 5*sendWindowMSS)
 }
 
 // TestSendWindowIgnoresOlderSegmentSeq checks that a reordered segment with a
@@ -4234,6 +4254,71 @@ func TestSendWindowAcrossSeqWraparound(t *testing.T) {
 	s.send(nil, s.peerSeq.Add(1), 3*sendWindowMSS, sendWindowMSS)
 	s.checkNoData()
 	s.checkZeroWindowProbe(s.rto(), 4*sendWindowMSS)
+}
+
+// TestSendWindowIgnoresOverlappingOlderSegment checks that the sender compares
+// SEG.SEQ as the segment arrived when the segment overlaps data that the
+// endpoint already received: a reordered segment with a lower SEG.SEQ does not
+// open a zero send window, and a later segment with a higher SEG.SEQ does.
+func TestSendWindowIgnoresOverlappingOlderSegment(t *testing.T) {
+	s := newSendWindowTest(t, context.TestInitialSequenceNumber, 3*sendWindowMSS, 4*sendWindowMSS)
+	s.write(4 * sendWindowMSS)
+	s.receiveData(0, 3*sendWindowMSS)
+
+	// The peer sends 3 bytes with a window of 1 MSS, and the segment is
+	// delayed. The peer then shrinks its window to zero and sends the first
+	// 2 bytes again, 1 byte in each segment.
+	s.send([]byte{1}, s.peerSeq, 3*sendWindowMSS, 0)
+	s.send([]byte{2}, s.peerSeq.Add(1), 3*sendWindowMSS, 0)
+	s.checkNoData()
+
+	// The delayed segment arrives. The endpoint already has its first 2
+	// bytes.
+	s.send([]byte{1, 2, 3}, s.peerSeq, 3*sendWindowMSS, sendWindowMSS)
+	s.checkNoData()
+	s.checkZeroWindowProbe(s.rto(), 3*sendWindowMSS)
+
+	// The peer sends bytes 2 to 4 with a zero window, and then bytes 3 to 5
+	// with a window of 1 MSS. The endpoint already has the first 2 bytes of
+	// each segment. The second segment is newer than the first and opens
+	// the window.
+	s.send([]byte{2, 3, 4}, s.peerSeq.Add(1), 3*sendWindowMSS, 0)
+	s.checkNoData()
+	s.send([]byte{3, 4, 5}, s.peerSeq.Add(2), 3*sendWindowMSS, sendWindowMSS)
+	s.receiveData(3*sendWindowMSS, sendWindowMSS)
+}
+
+// TestSendWindowStaleACKBeforeDuplicateACKs checks that window updates are not
+// counted as duplicate ACKs, and that a reordered ACK with a lower SEG.ACK does
+// not change the window that duplicate ACKs are compared with, so that 3
+// duplicate ACKs start a fast retransmit.
+func TestSendWindowStaleACKBeforeDuplicateACKs(t *testing.T) {
+	s := newSendWindowTest(t, context.TestInitialSequenceNumber, 8*sendWindowMSS, 6*sendWindowMSS)
+	s.write(6 * sendWindowMSS)
+	s.receiveData(0, 6*sendWindowMSS)
+
+	s.send(nil, s.peerSeq, sendWindowMSS, 7*sendWindowMSS)
+	s.send(nil, s.peerSeq, 2*sendWindowMSS, 6*sendWindowMSS)
+	s.checkNoData()
+
+	// The peer's application reads, and the peer sends 3 window updates.
+	// They are not duplicate ACKs.
+	for wnd := 7; wnd <= 9; wnd++ {
+		s.send(nil, s.peerSeq, 2*sendWindowMSS, seqnum.Size(wnd*sendWindowMSS))
+		s.checkNoData()
+	}
+
+	// The first ACK arrives again, late. Then the third segment is lost, and
+	// the next 3 segments give 3 duplicate ACKs.
+	s.send(nil, s.peerSeq, sendWindowMSS, 7*sendWindowMSS)
+	for range 2 {
+		s.send(nil, s.peerSeq, 2*sendWindowMSS, 9*sendWindowMSS)
+		s.checkNoData()
+	}
+
+	// The third duplicate ACK starts a fast retransmit of the lost segment.
+	s.send(nil, s.peerSeq, 2*sendWindowMSS, 9*sendWindowMSS)
+	s.receiveData(2*sendWindowMSS, sendWindowMSS)
 }
 
 func TestScaledWindowConnect(t *testing.T) {
